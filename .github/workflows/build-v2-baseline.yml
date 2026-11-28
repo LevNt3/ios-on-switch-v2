@@ -23,11 +23,41 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
 
-      # --//install:prebuilt=release needs zero Xcode; freeing Xcode gives room for the IPSW and 1 TiB sparse APFS compose.
-      - name: Free disk space on macos-15 runner
+      - name: Select latest Xcode and reclaim disk space on macos-15
         run: |
-          sudo rm -rf /Applications/Xcode*.app /Library/Developer/CoreSimulator /Library/Developer/CommandLineTools || true
-          sudo xcode-select --reset || true
+          ls -ld /Applications/Xcode*.app
+          latest_xcode="$(python3 - <<'PY'
+          import glob, plistlib, pathlib
+
+          best = None
+          for p in glob.glob('/Applications/Xcode*.app'):
+              real = pathlib.Path(p).resolve()
+              vplist = real / 'Contents/Info.plist'
+              if not vplist.is_file():
+                  continue
+              ver = plistlib.loads(vplist.read_bytes()).get('CFBundleShortVersionString', '0')
+              key = tuple(int(x) for x in ver.split('.') if x.isdigit())
+              if best is None or key > best[0]:
+                  best = (key, str(real))
+          if not best:
+              raise SystemExit('No /Applications/Xcode*.app found on runner')
+          print(best[1])
+          PY
+          )"
+          echo "Selecting Xcode: $latest_xcode"
+          sudo xcode-select -s "$latest_xcode/Contents/Developer"
+          xcrun --find clang
+          xcodebuild -version
+
+          # Keep only the selected Xcode and drop simulators so the IPSW + APFS compose have plenty of free space.
+          sudo rm -rf /Library/Developer/CoreSimulator || true
+          for app in /Applications/Xcode*.app; do
+            real_app="$(cd "$app" && pwd -P)"
+            if [ "$real_app" != "$latest_xcode" ] && [ ! -L "$app" ]; then
+              echo "Removing unused Xcode bundle: $app ($real_app)"
+              sudo rm -rf "$app"
+            fi
+          done
           df -h
 
       - uses: bazel-contrib/setup-bazel@0.19.1
@@ -46,16 +76,24 @@ jobs:
           cache-save: false
           bazelrc: build --show_progress_rate_limit=30
 
-      - name: Resolve prebuilt release-assets (published release or latest main CI artifact)
+      - name: Resolve prebuilt release-assets and configure user.bazelrc
         env:
           GH_TOKEN: ${{ github.token }}
           ASSETS_REPO: ${{ inputs.release_assets_repo }}
           ASSETS_RUN_ID: ${{ inputs.release_assets_run_id }}
         run: |
+          {
+            echo "common --lockfile_mode=update"
+            echo "build --//install:prebuilt=release"
+            # Skip //gpu/seed:tree -> //gpu/seed:crawl -> //apps/hwtest:SwitchHWTest17 so rules_apple and C++/ObjC/Swift
+            # never analyze against //bazel/toolchains/none:cc under prebuilt=release.
+            echo "build --//install:shader_seed=//install:none"
+            echo "build --//install:shader_seed_size=//install:none"
+          } > user.bazelrc
+
           version="$(sed -n 's/^    version = "\(.*\)",$/\1/p' MODULE.bazel | head -n1)"
           if curl -fsSLI "https://github.com/$ASSETS_REPO/releases/download/$version/SHA256SUMS" >/dev/null 2>&1; then
             echo "Found published release assets for $version."
-            echo "RELEASE_REPO_ENV=" >> "$GITHUB_ENV"
             exit 0
           fi
 
@@ -74,13 +112,24 @@ jobs:
           gh run download "$run_id" --repo "$ASSETS_REPO" --name release-assets --dir "$assets_dir"
           (cd "$assets_dir" && shasum -a 256 -c SHA256SUMS)
           echo "SWITCH_RELEASE_DIR=$assets_dir" >> "$GITHUB_ENV"
-          echo "RELEASE_REPO_ENV=--repo_env=SWITCH_RELEASE_DIR=$assets_dir" >> "$GITHUB_ENV"
+          echo "common --repo_env=SWITCH_RELEASE_DIR=$assets_dir" >> user.bazelrc
+
+      - name: Update Bazel lockfile and verify zero source-compile actions in prebuilt graph
+        run: |
+          bazel mod deps --lockfile_mode=update
+          found="$(bazel aquery --output=text --include_commandline=false \
+            "mnemonic('(Cpp|Objc|Swift|Rustc).*', deps(//install:packed_image))")"
+          if grep -q '^action ' <<<"$found"; then
+            grep -E "^action |^  (Mnemonic|Target):" <<<"$found"
+            echo "::error:://install:packed_image resolved unexpected source compile actions under --//install:prebuilt=release."
+            exit 1
+          fi
 
       - name: Build baseline IOS17.SII.* image (prebuilt=release)
         run: |
           mkdir -p "$RUNNER_TEMP/sd-image"
-          bazel build --//install:prebuilt=release $RELEASE_REPO_ENV //:image //install:packed_image
-          bazel run --//install:prebuilt=release $RELEASE_REPO_ENV //:image -- --out "$RUNNER_TEMP/sd-image"
+          bazel build --lockfile_mode=update --//install:prebuilt=release //:image //install:packed_image
+          bazel run --lockfile_mode=update --//install:prebuilt=release //:image -- --out "$RUNNER_TEMP/sd-image"
           test -f "$RUNNER_TEMP/sd-image/switchroot/ios/IOS17.SII.001"
           ls -lh "$RUNNER_TEMP/sd-image/switchroot/ios/"
 
@@ -88,13 +137,13 @@ jobs:
         run: |
           launchd_dir="$RUNNER_TEMP/launchd-dir"
           mkdir -p "$launchd_dir"
-          bazel build --//install:prebuilt=release $RELEASE_REPO_ENV --output_groups=launchd_catalog //boot:package
-          bazel build --//install:prebuilt=release $RELEASE_REPO_ENV //drivers/SwitchInstallPolicy:installd
+          bazel build --lockfile_mode=update --//install:prebuilt=release --output_groups=launchd_catalog //boot:package
+          bazel build --lockfile_mode=update --//install:prebuilt=release //drivers/SwitchInstallPolicy:installd
 
-          for f in $(bazel cquery --//install:prebuilt=release $RELEASE_REPO_ENV --output_groups=launchd_catalog --output=files //boot:package); do
+          for f in $(bazel cquery --lockfile_mode=update --//install:prebuilt=release --output_groups=launchd_catalog --output=files //boot:package); do
             cp -L "$f" "$launchd_dir/"
           done
-          installd_bin="$(bazel cquery --//install:prebuilt=release $RELEASE_REPO_ENV --output=files //drivers/SwitchInstallPolicy:installd | head -n1)"
+          installd_bin="$(bazel cquery --lockfile_mode=update --//install:prebuilt=release --output=files //drivers/SwitchInstallPolicy:installd | head -n1)"
           cp -L "$installd_bin" "$launchd_dir/installd"
 
           for req in launchd.plist launchd.plist.sig launchd.trustcache launchd.sha256 installd; do
