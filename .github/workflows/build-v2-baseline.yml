@@ -1,0 +1,130 @@
+name: Build V2 baseline artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_assets_repo:
+        description: GitHub repo to pull release-assets from if no release tag is published yet
+        type: string
+        default: brunostjohn/ios-on-switch-lmao
+      release_assets_run_id:
+        description: Optional workflow run ID holding release-assets (empty picks latest main run)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build-baseline:
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      # --//install:prebuilt=release needs zero Xcode; freeing Xcode gives room for the IPSW and 1 TiB sparse APFS compose.
+      - name: Free disk space on macos-15 runner
+        run: |
+          sudo rm -rf /Applications/Xcode*.app /Library/Developer/CoreSimulator /Library/Developer/CommandLineTools || true
+          sudo xcode-select --reset || true
+          df -h
+
+      - uses: bazel-contrib/setup-bazel@0.19.1
+        with:
+          bazelisk-cache: true
+          repository-cache: |
+            - MODULE.bazel
+            - MODULE.bazel.lock
+            - bazel/lint/tools.bzl
+            - bazel/llvm/llvm.bzl
+            - bazel/python/requirements_lock.txt
+            - bazel/rust/crates.lock.json
+            - gpu/deps.bzl
+            - ipsw/pins.bzl
+            - third_party/mesa/bazel/repos.bzl
+          cache-save: false
+          bazelrc: build --show_progress_rate_limit=30
+
+      - name: Resolve prebuilt release-assets (published release or latest main CI artifact)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSETS_REPO: ${{ inputs.release_assets_repo }}
+          ASSETS_RUN_ID: ${{ inputs.release_assets_run_id }}
+        run: |
+          version="$(sed -n 's/^    version = "\(.*\)",$/\1/p' MODULE.bazel | head -n1)"
+          if curl -fsSLI "https://github.com/$ASSETS_REPO/releases/download/$version/SHA256SUMS" >/dev/null 2>&1; then
+            echo "Found published release assets for $version."
+            echo "RELEASE_REPO_ENV=" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          assets_dir="$RUNNER_TEMP/release-assets"
+          mkdir -p "$assets_dir"
+          run_id="$ASSETS_RUN_ID"
+          if [ -z "$run_id" ]; then
+            run_id="$(gh api "repos/$ASSETS_REPO/actions/artifacts?name=release-assets&per_page=20" \
+              --jq '.artifacts[] | select(.expired == false and .workflow_run.head_branch == "main") | .workflow_run.id' | head -n1)"
+          fi
+          if [ -z "$run_id" ]; then
+            echo "::error::No published GitHub release for $version and no unexpired main release-assets artifact in $ASSETS_REPO."
+            exit 1
+          fi
+          echo "Downloading release-assets from $ASSETS_REPO run $run_id..."
+          gh run download "$run_id" --repo "$ASSETS_REPO" --name release-assets --dir "$assets_dir"
+          (cd "$assets_dir" && shasum -a 256 -c SHA256SUMS)
+          echo "SWITCH_RELEASE_DIR=$assets_dir" >> "$GITHUB_ENV"
+          echo "RELEASE_REPO_ENV=--repo_env=SWITCH_RELEASE_DIR=$assets_dir" >> "$GITHUB_ENV"
+
+      - name: Build baseline IOS17.SII.* image (prebuilt=release)
+        run: |
+          mkdir -p "$RUNNER_TEMP/sd-image"
+          bazel build --//install:prebuilt=release $RELEASE_REPO_ENV //:image //install:packed_image
+          bazel run --//install:prebuilt=release $RELEASE_REPO_ENV //:image -- --out "$RUNNER_TEMP/sd-image"
+          test -f "$RUNNER_TEMP/sd-image/switchroot/ios/IOS17.SII.001"
+          ls -lh "$RUNNER_TEMP/sd-image/switchroot/ios/"
+
+      - name: Build and collect launchd catalog + patched installd
+        run: |
+          launchd_dir="$RUNNER_TEMP/launchd-dir"
+          mkdir -p "$launchd_dir"
+          bazel build --//install:prebuilt=release $RELEASE_REPO_ENV --output_groups=launchd_catalog //boot:package
+          bazel build --//install:prebuilt=release $RELEASE_REPO_ENV //drivers/SwitchInstallPolicy:installd
+
+          for f in $(bazel cquery --//install:prebuilt=release $RELEASE_REPO_ENV --output_groups=launchd_catalog --output=files //boot:package); do
+            cp -L "$f" "$launchd_dir/"
+          done
+          installd_bin="$(bazel cquery --//install:prebuilt=release $RELEASE_REPO_ENV --output=files //drivers/SwitchInstallPolicy:installd | head -n1)"
+          cp -L "$installd_bin" "$launchd_dir/installd"
+
+          for req in launchd.plist launchd.plist.sig launchd.trustcache launchd.sha256 installd; do
+            test -s "$launchd_dir/$req"
+          done
+          (cd "$launchd_dir" && shasum -a 256 -- *)
+
+      - name: Upload IOS17.SII.* baseline SD image
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ios17-sii-baseline
+          path: ${{ runner.temp }}/sd-image
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload 21H461 launchd catalog and patched installd
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ios17-launchd-and-installd
+          path: ${{ runner.temp }}/launchd-dir
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload release-assets bundle (for Linux Stage 1 script)
+        if: env.SWITCH_RELEASE_DIR != ''
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ios17-release-assets
+          path: ${{ env.SWITCH_RELEASE_DIR }}
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
