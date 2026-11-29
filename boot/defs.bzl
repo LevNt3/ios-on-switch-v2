@@ -628,3 +628,48 @@ boot_package = rule(
         "_readelf": attr.label(default = "@llvm//:bin/llvm-readelf", cfg = "exec", allow_single_file = True),
     },
 )
+
+
+def define_boot_packages(
+        name,
+        baseline_name,
+        bl31,
+        bootlogo,
+        bootstrap_manifest,
+        bootstrap_payload,
+        icon,
+        ini,
+        installer_entitlements,
+        launchd_catalog,
+        launchd_catalog_signature,
+        overlay_binaries,
+        overlay_data,
+        overlay_files,
+        overlay_manifest,
+        portrait_header,
+        **kwargs):
+    shared = {
+        "bl31": bl31,
+        "bootlogo": bootlogo,
+        "bootstrap_manifest": bootstrap_manifest,
+        "bootstrap_payload": bootstrap_payload,
+        "icon": icon,
+        "ini": ini,
+        "installer_entitlements": installer_entitlements,
+        "launchd_catalog": launchd_catalog,
+        "launchd_catalog_signature": launchd_catalog_signature,
+        "overlay_binaries": overlay_binaries,
+        "overlay_data": overlay_data,
+        "overlay_files": overlay_files,
+        "overlay_manifest": overlay_manifest,
+        "portrait_header": portrait_header,
+    }
+    full = dict(shared)
+    full.update(kwargs)
+    boot_package(name = name, **full)
+    boot_baseline_package(
+        name = baseline_name,
+        out = "ios_baseline",
+        tags = ["manual"],
+        **shared
+    )
