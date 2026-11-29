@@ -248,7 +248,7 @@ metal_seed = rule(
         "_libraries": attr.label(default = "//drivers/TegraGM20BMetal:libraries", executable = True, cfg = "exec"),
         "_plan": attr.label(default = "//tools/gpu/shaders:plan", executable = True, cfg = "exec"),
         "_native_seed": attr.label(default = "//tools/gpu/shaders:native_seed", executable = True, cfg = "exec"),
-        "_seedpack": attr.label(default = "//kits/SwitchSeedPack:seedpack", executable = True, cfg = "exec"),
+        "seedpack": attr.label(executable = True, cfg = "exec", doc = "native seed packer binary; omit to use the built-in Python packer"),
         "_profile": attr.label(default = "//bazel:profile", providers = [BuildSettingInfo]),
         "_merge": attr.label(default = "//tools/gpu/shaders:merge", executable = True, cfg = "exec"),
     },

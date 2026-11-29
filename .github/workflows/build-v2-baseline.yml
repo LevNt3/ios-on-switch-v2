@@ -96,10 +96,6 @@ jobs:
             echo "common --lockfile_mode=update"
             echo "build --//install:prebuilt=release"
             echo "build --//deploy:boot_package=//boot:baseline_package"
-            # Skip //gpu/seed:tree -> //gpu/seed:crawl -> //apps/hwtest:SwitchHWTest17 so rules_apple and C++/ObjC/Swift
-            # never analyze against //bazel/toolchains/none:cc under prebuilt=release.
-            echo "build --//install:shader_seed=//install:none"
-            echo "build --//install:shader_seed_size=//install:none"
           } > user.bazelrc
 
           version="$(sed -n 's/^    version = "\(.*\)",$/\1/p' MODULE.bazel | head -n1)"
@@ -157,7 +153,16 @@ jobs:
               *(f"overlay/{src}" for src in overlay_binaries.values()),
           ]
           required_sd = ["bootloader/payloads/install-ios.bin"]
-          required_host = ["apfs_tool", "lz4"]
+          required_host = [
+              "apfs_tool",
+              "lz4",
+              "shader/MANIFEST.json",
+              "shader/raw/context.log",
+              "shader/raw/directpack",
+              "shader/raw/libmock_iokit.dylib",
+              "shader/raw/native-seed",
+              "shader/raw/own.metallib",
+          ]
 
           def tar_members(path: pathlib.Path) -> set[str]:
               with tarfile.open(path) as tf:

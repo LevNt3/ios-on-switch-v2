@@ -11,6 +11,8 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
+from tools.gpu.shaders import seedpack
+
 DERIVED = '# derived'
 
 
@@ -312,7 +314,11 @@ def pack(args: argparse.Namespace, work: Path) -> None:
         ''.join(f'{tier}\t{name}\t{(args.seed / path).absolute()}\n' for name, (tier, path) in sorted(records.items()))
     )
     identity = int(stack, 16).to_bytes(32, 'little').hex()
-    run([args.tool.absolute(), args.out.absolute() / f'rec-{stack}', '8', identity, listing], work)
+    out_dir = args.out.absolute() / f'rec-{stack}'
+    if args.tool:
+        run([args.tool.absolute(), out_dir, '8', identity, listing], work)
+    else:
+        seedpack.write_from_listing(out_dir, 8, identity, listing)
 
 
 def check(args: argparse.Namespace) -> None:
@@ -330,12 +336,13 @@ def main() -> None:
     for step, names in (
         ('bucket', ('raw', 'root', 'store', 'qc', 'lines', 'out')),
         ('stamp', ('raw', 'manifest', 'out')),
-        ('pack', ('seed', 'tool', 'out')),
+        ('pack', ('seed', 'out')),
         ('check', ('seed', 'out')),
     ):
         command = steps.add_parser(step)
         for name in names:
             command.add_argument('--' + name, type=Path, required=True)
+    steps.choices['pack'].add_argument('--tool', type=Path)
     steps.choices['bucket'].add_argument('--embedded', type=Path, action='append', default=[])
     steps.choices['stamp'].add_argument('--bucket', type=Path, action='append', default=[])
     steps.choices['stamp'].add_argument('--lines', type=Path, action='append', default=[])

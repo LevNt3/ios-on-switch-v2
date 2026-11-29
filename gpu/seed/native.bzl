@@ -95,13 +95,16 @@ def native_pack(ctx, stamped):
     args = ctx.actions.args()
     args.add("pack")
     args.add("--seed", stamped.path)
-    args.add("--tool", ctx.executable._seedpack)
+    tools = []
+    if ctx.executable.seedpack:
+        args.add("--tool", ctx.executable.seedpack)
+        tools.append(ctx.executable.seedpack)
     args.add("--out", packed.path)
     ctx.actions.run(
         executable = ctx.executable._native_seed,
         arguments = [args],
         inputs = [stamped],
-        tools = [ctx.executable._seedpack],
+        tools = tools,
         outputs = [packed],
         mnemonic = "MetalNativePack",
         progress_message = "Packing native records for the device",

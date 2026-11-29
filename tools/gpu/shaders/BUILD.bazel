@@ -51,9 +51,21 @@ py_test(
     deps = [":metallib"],
 )
 
+py_library(
+    name = "seedpack",
+    srcs = ["seedpack.py"],
+)
+
+py_test(
+    name = "seedpack_test",
+    srcs = ["seedpack_test.py"],
+    deps = [":seedpack"],
+)
+
 py_binary(
     name = "native_seed",
     srcs = ["native_seed.py"],
+    deps = [":seedpack"],
 )
 
 py_test(
@@ -63,7 +75,10 @@ py_test(
         "native_seed_test.py",
     ],
     data = ["//kits/SwitchSeedPack:seedpack"],
-    deps = ["@rules_python//python/runfiles"],
+    deps = [
+        ":seedpack",
+        "@rules_python//python/runfiles",
+    ],
 )
 
 py_binary(

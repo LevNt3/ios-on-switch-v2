@@ -14,7 +14,8 @@ from pathlib import Path
 
 from tools.install import compose, extents, host, manifest, progress
 
-ALIGN = 4096
+# Hekate f_read_fast requires cluster-aligned file offsets (up to 1 MiB clusters on FAT32/exFAT).
+ALIGN = 1 << 20
 WORKERS = os.cpu_count() or 4
 IN_FLIGHT = 2 * WORKERS
 
@@ -114,7 +115,7 @@ def _settle(fd: int, offset: int, item: tuple, punch: bool) -> bytes:
 
 
 def boot_records(boot_files: list[tuple[str, Path]]) -> list[manifest.Boot]:
-    """Place the boot files in the boot region, in order, each on a 4 KiB boundary, with their chunk hashes."""
+    """Place the boot files in the boot region, in order, each on a 1 MiB boundary, with their chunk hashes."""
     records, at = [], manifest.BOOT_OFFSET
     for name, source in boot_files:
         data = Path(source).read_bytes()

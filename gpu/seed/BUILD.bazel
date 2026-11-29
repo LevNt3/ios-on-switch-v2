@@ -1,3 +1,4 @@
+load("@bazel_skylib//lib:selects.bzl", "selects")
 load("@bazel_skylib//rules:common_settings.bzl", "string_flag")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("//bazel/lint:defs.bzl", "lint_files")
@@ -62,14 +63,31 @@ tools_archive(
     tools = ":local_tools",
 )
 
+selects.config_setting_group(
+    name = "local_ios17",
+    match_all = [
+        "//install:from_local",
+        "//ipsw:ios17",
+    ],
+)
+
+selects.config_setting_group(
+    name = "local_ios27",
+    match_all = [
+        "//install:from_local",
+        "//ipsw:ios27",
+    ],
+)
+
 shader_crawl(
     name = "crawl",
     applications = select({
-        "//ipsw:ios17": ["//apps/hwtest:SwitchHWTest17"],
-        "//ipsw:ios27": [
+        ":local_ios17": ["//apps/hwtest:SwitchHWTest17"],
+        ":local_ios27": [
             "//apps/hwtest:SwitchHWTest27",
             "//apps/hwtest:SwitchHWTest27e",
         ],
+        "//conditions:default": [],
     }),
     embedded = [GM20B_METAL + ":plugin/TwoPlaneStandIn.h"],
     inventory = "@ipsw//:crawl_inventory",
@@ -86,6 +104,10 @@ metal_seed(
     depth = ":depth",
     device_libraries = "@gpu_device_data//:libraries",
     replies = "@gpu_device_data//:replies",
+    seedpack = select({
+        "//install:from_release": None,
+        "//conditions:default": "//kits/SwitchSeedPack:seedpack",
+    }),
     tags = ["manual"],
     tools = ":tools",
 )
