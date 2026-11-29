@@ -95,6 +95,7 @@ jobs:
           {
             echo "common --lockfile_mode=update"
             echo "build --//install:prebuilt=release"
+            echo "build --//deploy:boot_package=//boot:baseline_package"
             # Skip //gpu/seed:tree -> //gpu/seed:crawl -> //apps/hwtest:SwitchHWTest17 so rules_apple and C++/ObjC/Swift
             # never analyze against //bazel/toolchains/none:cc under prebuilt=release.
             echo "build --//install:shader_seed=//install:none"
@@ -230,22 +231,22 @@ jobs:
           echo "SWITCH_RELEASE_DIR=$assets_dir" >> "$GITHUB_ENV"
           echo "common --repo_env=SWITCH_RELEASE_DIR=$assets_dir" >> user.bazelrc
 
-      - name: Update Bazel lockfile and verify zero source-compile actions in prebuilt graph
+      - name: Update Bazel lockfile and verify zero source-compile or BootBl33 actions in prebuilt graph
         run: |
           bazel mod deps --lockfile_mode=update
           found="$(bazel aquery --output=text --include_commandline=false \
-            "mnemonic('(Cpp|Objc|Swift|Rustc).*', deps(//install:packed_image))")"
+            "mnemonic('(Cpp|Objc|Swift|Rustc).*|BootBl33', deps(//install:packed_image))")"
           if grep -q '^action ' <<<"$found"; then
             grep -E "^action |^  (Mnemonic|Target):" <<<"$found"
-            echo "::error:://install:packed_image resolved unexpected source compile actions under --//install:prebuilt=release."
+            echo "::error:://install:packed_image resolved unexpected source compile or BootBl33 actions under --//install:prebuilt=release."
             exit 1
           fi
 
       - name: Build baseline IOS17.SII.* image (prebuilt=release)
         run: |
           mkdir -p "$RUNNER_TEMP/sd-image"
-          bazel build --lockfile_mode=update --//install:prebuilt=release //:image //install:packed_image
-          bazel run --lockfile_mode=update --//install:prebuilt=release //:image -- --out "$RUNNER_TEMP/sd-image"
+          bazel build --lockfile_mode=update --//install:prebuilt=release --//deploy:boot_package=//boot:baseline_package //:image //install:packed_image
+          bazel run --lockfile_mode=update --//install:prebuilt=release --//deploy:boot_package=//boot:baseline_package //:image -- --out "$RUNNER_TEMP/sd-image"
           test -f "$RUNNER_TEMP/sd-image/switchroot/ios/IOS17.SII.001"
           ls -lh "$RUNNER_TEMP/sd-image/switchroot/ios/"
 

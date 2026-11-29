@@ -155,6 +155,32 @@ def _compile_loader(ctx, out, profile, layout_h, runs_h, constants):
     )
     return loader
 
+def _assemble_package(ctx, dest, switchroot, overlay, bootstrap_manifest, helper, seed_pin, mnemonic, message):
+    commands = [
+        'set -e; out="$1"',
+        '/bin/mkdir -p "$out/switchroot/ios" "$out/bootloader/ini" "$out/bootloader/res"',
+        '/bin/cp -R -L "%s" "$out/overlay"' % overlay.path,
+        '/bin/mkdir -p "$out/bootstrap"',
+        '/bin/cp -L "%s" "$out/bootstrap/payload.tar"' % ctx.file.bootstrap_payload.path,
+        '/bin/cp -L "%s" "$out/bootstrap/manifest.json"' % bootstrap_manifest.path,
+        '/bin/cp -L "%s" "$out/bootloader/ini/ios.ini"' % ctx.file.ini.path,
+        '/bin/cp -L "%s" "$out/bootloader/res/icon_ios_hue.bmp"' % ctx.file.icon.path,
+    ] + [
+        '/bin/cp -L "%s" "$out/switchroot/ios/%s"' % (f.path, n)
+        for n, f in sorted(switchroot.items())
+    ]
+    if seed_pin:
+        commands.append('/bin/cp -L "%s" "$out/installer-bundle.json"' % seed_pin.path)
+    ctx.actions.run_shell(
+        command = "\n".join(commands),
+        arguments = [dest.path],
+        inputs = [overlay, ctx.file.ini, ctx.file.icon, ctx.file.bootstrap_payload, bootstrap_manifest, helper] + switchroot.values() + ([seed_pin] if seed_pin else []),
+        outputs = [dest],
+        mnemonic = mnemonic,
+        progress_message = message,
+    )
+
+
 def _boot_package_impl(ctx):
     name = ctx.attr.name
 
@@ -415,40 +441,25 @@ def _boot_package_impl(ctx):
         "bl33.bin": bl33,
         "bootlogo.bmp": ctx.file.bootlogo,
     }
+    baseline_switchroot = {
+        "bl31.bin": ctx.file.bl31,
+        "bootlogo.bmp": ctx.file.bootlogo,
+    }
     package = ctx.actions.declare_directory(ctx.attr.out)
+    baseline_package = ctx.actions.declare_directory(ctx.attr.out + "_baseline")
     seed_pin = None
     seed = binaries.get("build/switch-apps/SwitchInstaller.ipa")
     if seed:
         seed_pin = out("installer-bundle.json")
         policy = ctx.file.installer_entitlements
         _run(ctx, ctx.executable._installer_seed_pin, [seed.path, seed_pin.path, policy.path, profile], [seed, policy], [seed_pin], "InstallerSeedPin", "Pinning the signed Installer bundle")
-    commands = [
-        'set -e; out="$1"',
-        '/bin/mkdir -p "$out/switchroot/ios" "$out/bootloader/ini" "$out/bootloader/res"',
-        '/bin/cp -R -L "%s" "$out/overlay"' % overlay.path,
-        '/bin/mkdir -p "$out/bootstrap"',
-        '/bin/cp -L "%s" "$out/bootstrap/payload.tar"' % ctx.file.bootstrap_payload.path,
-        '/bin/cp -L "%s" "$out/bootstrap/manifest.json"' % bootstrap_manifest.path,
-        '/bin/cp -L "%s" "$out/bootloader/ini/ios.ini"' % ctx.file.ini.path,
-        '/bin/cp -L "%s" "$out/bootloader/res/icon_ios_hue.bmp"' % ctx.file.icon.path,
-    ] + [
-        '/bin/cp -L "%s" "$out/switchroot/ios/%s"' % (f.path, n)
-        for n, f in sorted(switchroot.items())
-    ]
-    if seed_pin:
-        commands.append('/bin/cp -L "%s" "$out/installer-bundle.json"' % seed_pin.path)
-    ctx.actions.run_shell(
-        command = "\n".join(commands),
-        arguments = [package.path],
-        inputs = [overlay, ctx.file.ini, ctx.file.icon, ctx.file.bootstrap_payload, bootstrap_manifest, helper] + switchroot.values() + ([seed_pin] if seed_pin else []),
-        outputs = [package],
-        mnemonic = "BootPackage",
-        progress_message = "Assembling the iOS boot entry",
-    )
+    _assemble_package(ctx, package, switchroot, overlay, bootstrap_manifest, helper, seed_pin, "BootPackage", "Assembling the iOS boot entry")
+    _assemble_package(ctx, baseline_package, baseline_switchroot, overlay, bootstrap_manifest, helper, seed_pin, "BootBaselinePackage", "Assembling the iOS APFS baseline boot entry")
     return [
         DefaultInfo(files = depset([package])),
         OutputGroupInfo(
             adt = depset([adt]),
+            apfs_baseline = depset([baseline_package]),
             boot_script = depset([script_text]),
             constants = depset([constants]),
             kernel_window = depset([window, layout_h, runs_h, constants, window_plan]),

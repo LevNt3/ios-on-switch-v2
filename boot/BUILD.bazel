@@ -314,6 +314,13 @@ filegroup(
     output_group = "kernel_window",
 )
 
+filegroup(
+    name = "baseline_package",
+    srcs = [":package"],
+    output_group = "apfs_baseline",
+    tags = ["manual"],
+)
+
 py_test(
     name = "window_decode_test",
     size = "small",
