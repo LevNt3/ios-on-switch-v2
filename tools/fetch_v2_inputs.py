@@ -146,6 +146,45 @@ def _parse_sha256sums(text: str) -> dict[str, str]:
     return sums
 
 
+def _missing_release_inputs(release_dir: Path, version: str) -> list[str]:
+    ns: dict = {}
+    exec((REPO_ROOT / 'boot/overlay.bzl').read_text(encoding='utf-8'), ns)
+    overlay_binaries = ns['OVERLAY_BINARIES']
+    bootstrap_packages = ns['BOOTSTRAP_PACKAGES']
+
+    img_name = f'ios-on-switch-lmao-{version}-image-inputs.tar'
+    sd_name = f'ios-on-switch-lmao-{version}-sd.zip'
+    missing: list[str] = []
+    if not (release_dir / img_name).is_file():
+        missing.append(img_name)
+    if not (release_dir / sd_name).is_file():
+        missing.append(sd_name)
+    if missing:
+        return missing
+
+    required_inputs = [
+        'gpu/trust.json',
+        'gpu/TegraGM20BMetal.trustcache',
+        'kernel/kernel.macho',
+        'kernel/prelink.json',
+        'loader/loader.uboot.bin',
+        'loader/constants.json',
+        'bootstrap/payload.tar',
+        'bootstrap/manifest.json',
+        *(f'bootstrap/packages/{pkg}.deb' for pkg in bootstrap_packages),
+        *(f'overlay/{src}' for src in overlay_binaries.values()),
+    ]
+    with tarfile.open(release_dir / img_name) as tf:
+        got_inputs = {m.name.lstrip('./') for m in tf.getmembers()}
+    with zipfile.ZipFile(release_dir / sd_name) as zf:
+        got_sd = {name.lstrip('./') for name in zf.namelist()}
+
+    missing.extend(f'inputs/{p}' for p in required_inputs if p not in got_inputs)
+    if 'bootloader/payloads/install-ios.bin' not in got_sd:
+        missing.append('sd/bootloader/payloads/install-ios.bin')
+    return missing
+
+
 def _unpack_release_dir(release_dir: Path, version: str, out_dir: Path) -> None:
     sums_path = release_dir / 'SHA256SUMS'
     if not sums_path.is_file():
@@ -164,6 +203,11 @@ def _unpack_release_dir(release_dir: Path, version: str, out_dir: Path) -> None:
         if got != sums[name]:
             raise SystemExit(f'{path}: SHA-256 mismatch ({got} != {sums[name]})')
 
+    missing = _missing_release_inputs(release_dir, version)
+    if missing:
+        preview = ', '.join(missing[:8])
+        raise SystemExit(f'{release_dir}: release archive missing {len(missing)} required paths ({preview})')
+
     _safe_extract_tar(release_dir / img_name, out_dir / 'release-inputs')
     _safe_extract_zip(release_dir / sd_name, out_dir / 'sd-base')
 
@@ -171,6 +215,8 @@ def _unpack_release_dir(release_dir: Path, version: str, out_dir: Path) -> None:
         out_dir / 'release-inputs/kernel/kernel.macho',
         out_dir / 'release-inputs/kernel/prelink.json',
         out_dir / 'release-inputs/gpu/TegraGM20BMetal.trustcache',
+        out_dir / 'release-inputs/overlay/build/switch-apps/SwitchInstaller.ipa',
+        out_dir / 'release-inputs/bootstrap/manifest.json',
         out_dir / 'sd-base/bootloader/payloads/install-ios.bin',
         out_dir / 'sd-base/bootloader/ini/ios.ini',
         out_dir / 'sd-base/switchroot/ios/bl31.bin',
@@ -221,28 +267,39 @@ def fetch_release(
         _unpack_release_dir(downloads, version, out_dir)
         return True
 
-    # Fallback: GitHub Actions release-assets artifact on main (requires GitHub token).
+    # Fallback: newest compatible GitHub Actions release-assets artifact (requires GitHub token).
     token = _github_token()
     if token:
         try:
             headers = {'Authorization': f'Bearer {token}', 'Accept': 'application/vnd.github+json'}
             data = json.loads(
                 _http_get(
-                    f'https://api.github.com/repos/{repo}/actions/artifacts?name=release-assets&per_page=20', headers
+                    f'https://api.github.com/repos/{repo}/actions/artifacts?name=release-assets&per_page=30', headers
                 )
             )
-            artifacts = [
-                a
-                for a in data.get('artifacts', [])
-                if not a.get('expired') and a.get('workflow_run', {}).get('head_branch') == 'main'
-            ]
-            if artifacts:
-                art = artifacts[0]
-                art_zip = downloads / f'release-assets-{art["workflow_run"]["id"]}.zip'
-                print(f'[release] Fetching main CI artifact release-assets (run {art["workflow_run"]["id"]})...')
+            artifacts = []
+            seen_runs: set[int] = set()
+            for a in data.get('artifacts', []):
+                if a.get('expired'):
+                    continue
+                run_id = a.get('workflow_run', {}).get('id')
+                if run_id and run_id not in seen_runs:
+                    seen_runs.add(run_id)
+                    artifacts.append(a)
+            for art in artifacts[:5]:
+                run_id = art['workflow_run']['id']
+                branch = art['workflow_run'].get('head_branch', '?')
+                art_zip = downloads / f'release-assets-{run_id}.zip'
+                print(f'[release] Fetching CI artifact release-assets (run {run_id}, branch {branch})...')
                 _download_file(art['archive_download_url'], art_zip, headers={'Authorization': f'Bearer {token}'})
-                unpacked = downloads / 'ci-artifact'
+                unpacked = downloads / f'ci-artifact-{run_id}'
                 _safe_extract_zip(art_zip, unpacked)
+                missing = _missing_release_inputs(unpacked, version)
+                if missing:
+                    print(
+                        f'[release] Skipping run {run_id} (missing {len(missing)} required paths, e.g. {missing[0]}).'
+                    )
+                    continue
                 _unpack_release_dir(unpacked, version, out_dir)
                 return True
         except (urllib.error.HTTPError, urllib.error.URLError) as err:
@@ -252,7 +309,7 @@ def fetch_release(
 
     msg = (
         f'[release] No public GitHub Release published at https://github.com/{repo}/releases for {version} '
-        'and no authenticated GITHUB_TOKEN/gh session was found to pull the main CI release-assets artifact.'
+        'and no compatible CI release-assets artifact could be downloaded.'
     )
     if allow_missing:
         print(msg)

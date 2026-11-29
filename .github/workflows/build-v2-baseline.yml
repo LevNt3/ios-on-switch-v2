@@ -8,7 +8,7 @@ on:
         type: string
         default: brunostjohn/ios-on-switch-lmao
       release_assets_run_id:
-        description: Optional workflow run ID holding release-assets (empty picks latest main run)
+        description: Optional workflow run ID holding release-assets (empty picks latest compatible run)
         type: string
         default: ""
 
@@ -108,19 +108,125 @@ jobs:
           fi
 
           assets_dir="$RUNNER_TEMP/release-assets"
-          mkdir -p "$assets_dir"
-          run_id="$ASSETS_RUN_ID"
-          if [ -z "$run_id" ]; then
-            run_id="$(gh api "repos/$ASSETS_REPO/actions/artifacts?name=release-assets&per_page=20" \
-              --jq '.artifacts[] | select(.expired == false and .workflow_run.head_branch == "main") | .workflow_run.id' | head -n1)"
+          if [ -n "$ASSETS_RUN_ID" ]; then
+            candidate_runs="$ASSETS_RUN_ID"
+          else
+            candidate_runs="$(gh api "repos/$ASSETS_REPO/actions/artifacts?name=release-assets&per_page=30" \
+              --jq '.artifacts[] | select(.expired == false) | .workflow_run.id' \
+              | awk '!seen[$0]++' | head -n 5)"
           fi
-          if [ -z "$run_id" ]; then
-            echo "::error::No published GitHub release for $version and no unexpired main release-assets artifact in $ASSETS_REPO."
+          if [ -z "$candidate_runs" ]; then
+            echo "::error::No published GitHub release for $version and no unexpired release-assets artifact in $ASSETS_REPO."
             exit 1
           fi
-          echo "Downloading release-assets from $ASSETS_REPO run $run_id..."
-          gh run download "$run_id" --repo "$ASSETS_REPO" --name release-assets --dir "$assets_dir"
+
+          selected_run=""
+          for run_id in $candidate_runs; do
+            rm -rf "$assets_dir"
+            mkdir -p "$assets_dir"
+            echo "Downloading release-assets from $ASSETS_REPO run $run_id..."
+            gh run download "$run_id" --repo "$ASSETS_REPO" --name release-assets --dir "$assets_dir"
+            (cd "$assets_dir" && shasum -a 256 -c SHA256SUMS)
+
+            if python3 - "$assets_dir" "$version" <<'PY'
+          import pathlib, shutil, sys, tarfile, zipfile
+
+          assets_dir = pathlib.Path(sys.argv[1])
+          version = sys.argv[2]
+
+          ns = {}
+          exec(pathlib.Path("boot/overlay.bzl").read_text(encoding="utf-8"), ns)
+          overlay_binaries = ns["OVERLAY_BINARIES"]
+          bootstrap_packages = ns["BOOTSTRAP_PACKAGES"]
+
+          img_tar = assets_dir / f"ios-on-switch-lmao-{version}-image-inputs.tar"
+          sd_zip = assets_dir / f"ios-on-switch-lmao-{version}-sd.zip"
+          host_tar = assets_dir / f"ios-on-switch-lmao-{version}-host-tools-darwin-arm64.tar"
+
+          required_inputs = [
+              "gpu/trust.json",
+              "gpu/TegraGM20BMetal.trustcache",
+              "kernel/kernel.macho",
+              "kernel/prelink.json",
+              "loader/loader.uboot.bin",
+              "loader/constants.json",
+              "bootstrap/payload.tar",
+              "bootstrap/manifest.json",
+              *(f"bootstrap/packages/{pkg}.deb" for pkg in bootstrap_packages),
+              *(f"overlay/{src}" for src in overlay_binaries.values()),
+          ]
+          required_sd = ["bootloader/payloads/install-ios.bin"]
+          required_host = ["apfs_tool", "lz4"]
+
+          def tar_members(path: pathlib.Path) -> set[str]:
+              with tarfile.open(path) as tf:
+                  return {m.name.lstrip("./") for m in tf.getmembers()}
+
+          def zip_members(path: pathlib.Path) -> set[str]:
+              with zipfile.ZipFile(path) as zf:
+                  return {name.lstrip("./") for name in zf.namelist()}
+
+          missing = []
+          for archive in (img_tar, sd_zip, host_tar):
+              if not archive.is_file():
+                  missing.append(str(archive.name))
+
+          if not missing:
+              got_inputs = tar_members(img_tar)
+              got_sd = zip_members(sd_zip)
+              got_host = tar_members(host_tar)
+              missing.extend(f"inputs/{p}" for p in required_inputs if p not in got_inputs)
+              missing.extend(f"sd/{p}" for p in required_sd if p not in got_sd)
+              missing.extend(f"host_tools/{p}" for p in required_host if p not in got_host)
+
+          if missing:
+              print(f"Release-assets run missing {len(missing)} required paths:", file=sys.stderr)
+              for item in missing[:20]:
+                  print(f"  - {item}", file=sys.stderr)
+              sys.exit(1)
+
+          keep = {img_tar.name, sd_zip.name, host_tar.name}
+          for entry in assets_dir.iterdir():
+              if entry.name not in keep and entry.name != "SHA256SUMS":
+                  if entry.is_dir():
+                      shutil.rmtree(entry)
+                  else:
+                      entry.unlink()
+
+          sums_path = assets_dir / "SHA256SUMS"
+          kept_lines = [
+              line for line in sums_path.read_text(encoding="utf-8").splitlines()
+              if len(line.replace("\t", " ").split()) == 2
+              and line.replace("\t", " ").split()[1].lstrip("*") in keep
+          ]
+          if len(kept_lines) != len(keep):
+              raise SystemExit(f"Expected {len(keep)} SHA256SUMS entries, kept {len(kept_lines)}")
+          sums_path.write_text("\n".join(kept_lines) + "\n", encoding="utf-8")
+
+          print(
+              f"Verified inputs/overlay/build/switch-apps/SwitchInstaller.ipa, "
+              f"inputs/bootstrap/manifest.json, and all {len(required_inputs) + len(required_sd) + len(required_host)} "
+              f"install/release.bzl targets."
+          )
+          PY
+            then
+              selected_run="$run_id"
+              break
+            fi
+
+            echo "Run $run_id is missing required install/release.bzl assets."
+            if [ -n "$ASSETS_RUN_ID" ]; then
+              echo "::error::Specified release_assets_run_id=$ASSETS_RUN_ID is incomplete."
+              exit 1
+            fi
+          done
+
+          if [ -z "$selected_run" ]; then
+            echo "::error::No release-assets artifact in $ASSETS_REPO contains all files required by install/release.bzl."
+            exit 1
+          fi
           (cd "$assets_dir" && shasum -a 256 -c SHA256SUMS)
+          echo "Selected release-assets run: $selected_run"
           echo "SWITCH_RELEASE_DIR=$assets_dir" >> "$GITHUB_ENV"
           echo "common --repo_env=SWITCH_RELEASE_DIR=$assets_dir" >> user.bazelrc
 
