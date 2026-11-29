@@ -52,12 +52,22 @@ jobs:
           # Keep only the selected Xcode and drop simulators so the IPSW + APFS compose have plenty of free space.
           sudo rm -rf /Library/Developer/CoreSimulator || true
           for app in /Applications/Xcode*.app; do
+            [ -L "$app" ] && continue
+            [ -d "$app" ] || continue
             real_app="$(cd "$app" && pwd -P)"
-            if [ "$real_app" != "$latest_xcode" ] && [ ! -L "$app" ]; then
+            if [ "$real_app" != "$latest_xcode" ]; then
               echo "Removing unused Xcode bundle: $app ($real_app)"
               sudo rm -rf "$app"
             fi
           done
+          for app in /Applications/Xcode*.app; do
+            if [ -L "$app" ] && [ ! -e "$app" ]; then
+              sudo rm -f "$app"
+            fi
+          done
+          if [ "$latest_xcode" != "/Applications/Xcode.app" ]; then
+            sudo ln -sfn "$latest_xcode" /Applications/Xcode.app
+          fi
           df -h
 
       - uses: bazel-contrib/setup-bazel@0.19.1
