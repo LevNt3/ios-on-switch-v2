@@ -181,31 +181,7 @@ def _assemble_package(ctx, dest, switchroot, overlay, bootstrap_manifest, helper
     )
 
 
-def _boot_package_impl(ctx):
-    name = ctx.attr.name
-
-    def out(path):
-        return ctx.actions.declare_file(name + "_work/" + path)
-
-    prebuilt = bool(ctx.attr.prebuilt_loader)
-    if prebuilt != bool(ctx.attr.prebuilt_loader_constants):
-        fail("prebuilt_loader and prebuilt_loader_constants go together")
-    if not prebuilt and not (ctx.file.xcode_env and ctx.file.xcode_identity):
-        fail("compiling the loader needs xcode_env and xcode_identity")
-    smp = ctx.attr.smp[BuildSettingInfo].value
-    profile = "release" if prebuilt else ctx.attr._profile[BuildSettingInfo].value
-    release = profile == "release"
-    hwtest_flag = ctx.attr._hwtest[BuildSettingInfo].value
-    if prebuilt and hwtest_flag == "true":
-        fail("--//bazel:hwtest=true requires --//install:prebuilt=local (release assets do not ship HW Test)")
-    hwtest = (not release) if hwtest_flag == "auto" else (hwtest_flag == "true")
-
-    # --- boot-args, overlay plan, ADT ------------------------------------------------------------------------------
-    boot_args = out("boot-args.txt")
-    flags = (["--smp"] if smp else []) + (["--release"] if release else [])
-    _run(ctx, ctx.executable._boot_args, [boot_args.path] + flags, [], [boot_args], "BootArgs", "Writing the boot-args")
-
-    # Manifest source -> file: the Mach-Os the trust module may name, then every other overlay file.
+def _prepare_overlay(ctx, out, profile, release, hwtest):
     binaries = {source: _one(target, "overlay binary") for target, source in ctx.attr.overlay_binaries.items()}
     files = dict(binaries)
     for target, source in ctx.attr.overlay_data.items():
@@ -283,6 +259,69 @@ def _boot_package_impl(ctx):
     args.add("--hwtest" if hwtest else "--no-hwtest")
     args.add("--out", plan)
     _run(ctx, ctx.executable._overlay, [args], [ctx.file.overlay_manifest, ctx.file.portrait_header], [plan], "OverlayPlan", "Planning the userland overlay")
+
+    overlay = ctx.actions.declare_directory(ctx.attr.name + "_work/overlay")
+    args = ctx.actions.args()
+    args.add("tree")
+    args.add("--plan", plan)
+    args.add_all(["%s=%s" % (source, f.path) for source, f in sorted(files.items())], before_each = "--file")
+    args.add("--out", overlay.path)
+    _run(ctx, ctx.executable._overlay, [args], [plan] + files.values(), [overlay], "OverlayTree", "Laying out the userland overlay")
+
+    seed_pin = None
+    seed = binaries.get("build/switch-apps/SwitchInstaller.ipa")
+    if seed:
+        seed_pin = out("installer-bundle.json")
+        policy = ctx.file.installer_entitlements
+        _run(ctx, ctx.executable._installer_seed_pin, [seed.path, seed_pin.path, policy.path, profile], [seed, policy], [seed_pin], "InstallerSeedPin", "Pinning the signed Installer bundle")
+
+    return struct(
+        binaries = binaries,
+        bootstrap_manifest = bootstrap_manifest,
+        catalog_digest = catalog_digest,
+        catalog_outputs = catalog_outputs,
+        catalog_trust = catalog_trust,
+        helper = helper,
+        overlay = overlay,
+        plan = plan,
+        seed_pin = seed_pin,
+    )
+
+
+def _boot_package_impl(ctx):
+    name = ctx.attr.name
+
+    def out(path):
+        return ctx.actions.declare_file(name + "_work/" + path)
+
+    prebuilt = bool(ctx.attr.prebuilt_loader)
+    if prebuilt != bool(ctx.attr.prebuilt_loader_constants):
+        fail("prebuilt_loader and prebuilt_loader_constants go together")
+    if not prebuilt and not (ctx.file.xcode_env and ctx.file.xcode_identity):
+        fail("compiling the loader needs xcode_env and xcode_identity")
+    smp = ctx.attr.smp[BuildSettingInfo].value
+    profile = "release" if prebuilt else ctx.attr._profile[BuildSettingInfo].value
+    release = profile == "release"
+    hwtest_flag = ctx.attr._hwtest[BuildSettingInfo].value
+    if prebuilt and hwtest_flag == "true":
+        fail("--//bazel:hwtest=true requires --//install:prebuilt=local (release assets do not ship HW Test)")
+    hwtest = (not release) if hwtest_flag == "auto" else (hwtest_flag == "true")
+
+    # --- boot-args, overlay plan, ADT ------------------------------------------------------------------------------
+    boot_args = out("boot-args.txt")
+    flags = (["--smp"] if smp else []) + (["--release"] if release else [])
+    _run(ctx, ctx.executable._boot_args, [boot_args.path] + flags, [], [boot_args], "BootArgs", "Writing the boot-args")
+
+    prep = _prepare_overlay(ctx, out, profile, release, hwtest)
+    binaries = prep.binaries
+    bootstrap_manifest = prep.bootstrap_manifest
+    catalog_digest = prep.catalog_digest
+    catalog_outputs = prep.catalog_outputs
+    catalog_trust = prep.catalog_trust
+    helper = prep.helper
+    overlay = prep.overlay
+    plan = prep.plan
+    seed_pin = prep.seed_pin
 
     adt = out("ios.adt")
     args = ctx.actions.args()
@@ -427,39 +466,17 @@ def _boot_package_impl(ctx):
     args.add("--out", bl33)
     _run(ctx, ctx.executable._bl33, [args], [u_boot, window, constants, script, loader, ctx.file.exporter, ctx.file.dtb] + loader_constants, [bl33], "BootBl33", "Staging the boot files and the kernel window in bl33.bin")
 
-    # --- the overlay and the directory -----------------------------------------------------------------------------
-    overlay = ctx.actions.declare_directory(name + "_work/overlay")
-    args = ctx.actions.args()
-    args.add("tree")
-    args.add("--plan", plan)
-    args.add_all(["%s=%s" % (source, f.path) for source, f in sorted(files.items())], before_each = "--file")
-    args.add("--out", overlay.path)
-    _run(ctx, ctx.executable._overlay, [args], [plan] + files.values(), [overlay], "OverlayTree", "Laying out the userland overlay")
-
     switchroot = {
         "bl31.bin": ctx.file.bl31,
         "bl33.bin": bl33,
         "bootlogo.bmp": ctx.file.bootlogo,
     }
-    baseline_switchroot = {
-        "bl31.bin": ctx.file.bl31,
-        "bootlogo.bmp": ctx.file.bootlogo,
-    }
     package = ctx.actions.declare_directory(ctx.attr.out)
-    baseline_package = ctx.actions.declare_directory(ctx.attr.out + "_baseline")
-    seed_pin = None
-    seed = binaries.get("build/switch-apps/SwitchInstaller.ipa")
-    if seed:
-        seed_pin = out("installer-bundle.json")
-        policy = ctx.file.installer_entitlements
-        _run(ctx, ctx.executable._installer_seed_pin, [seed.path, seed_pin.path, policy.path, profile], [seed, policy], [seed_pin], "InstallerSeedPin", "Pinning the signed Installer bundle")
     _assemble_package(ctx, package, switchroot, overlay, bootstrap_manifest, helper, seed_pin, "BootPackage", "Assembling the iOS boot entry")
-    _assemble_package(ctx, baseline_package, baseline_switchroot, overlay, bootstrap_manifest, helper, seed_pin, "BootBaselinePackage", "Assembling the iOS APFS baseline boot entry")
     return [
         DefaultInfo(files = depset([package])),
         OutputGroupInfo(
             adt = depset([adt]),
-            apfs_baseline = depset([baseline_package]),
             boot_script = depset([script_text]),
             constants = depset([constants]),
             kernel_window = depset([window, layout_h, runs_h, constants, window_plan]),
@@ -471,17 +488,89 @@ def _boot_package_impl(ctx):
         ),
     ]
 
+
+def _boot_baseline_package_impl(ctx):
+    name = ctx.attr.name
+
+    def out(path):
+        return ctx.actions.declare_file(name + "_work/" + path)
+
+    prebuilt = ctx.attr._prebuilt[BuildSettingInfo].value == "release"
+    profile = "release" if prebuilt else ctx.attr._profile[BuildSettingInfo].value
+    release = profile == "release"
+    hwtest_flag = ctx.attr._hwtest[BuildSettingInfo].value
+    if prebuilt and hwtest_flag == "true":
+        fail("--//bazel:hwtest=true requires --//install:prebuilt=local (release assets do not ship HW Test)")
+    hwtest = (not release) if hwtest_flag == "auto" else (hwtest_flag == "true")
+
+    prep = _prepare_overlay(ctx, out, profile, release, hwtest)
+    package = ctx.actions.declare_directory(ctx.attr.out)
+    _assemble_package(
+        ctx,
+        package,
+        {"bl31.bin": ctx.file.bl31, "bootlogo.bmp": ctx.file.bootlogo},
+        prep.overlay,
+        prep.bootstrap_manifest,
+        prep.helper,
+        prep.seed_pin,
+        "BootBaselinePackage",
+        "Assembling the iOS APFS baseline boot entry",
+    )
+    return [
+        DefaultInfo(files = depset([package])),
+        OutputGroupInfo(
+            installer_seed = depset([prep.seed_pin] if prep.seed_pin else []),
+            launchd_catalog = depset(prep.catalog_outputs),
+            overlay = depset([prep.plan, prep.overlay]),
+        ),
+    ]
+
 def _tool(label):
     return attr.label(default = label, executable = True, cfg = "exec")
+
+_BASELINE_SHARED_ATTRS = {
+    "ini": attr.label(mandatory = True, allow_single_file = True, doc = "bootloader/ini/ios.ini"),
+    "bl31": attr.label(mandatory = True, allow_single_file = True),
+    "bootlogo": attr.label(mandatory = True, allow_single_file = True),
+    "icon": attr.label(mandatory = True, allow_single_file = True),
+    "bootstrap_payload": attr.label(mandatory = True, allow_single_file = True),
+    "bootstrap_manifest": attr.label(mandatory = True, allow_single_file = True),
+    "launchd_catalog": attr.label(allow_single_file = True),
+    "launchd_catalog_signature": attr.label(allow_single_file = True),
+    "overlay_manifest": attr.label(mandatory = True, allow_single_file = True),
+    "installer_entitlements": attr.label(allow_single_file = True),
+    "_installer_seed_pin": _tool("//tools/package:installer_seed_pin"),
+    "portrait_header": attr.label(mandatory = True, allow_single_file = True),
+    "overlay_binaries": attr.label_keyed_string_dict(allow_files = True, doc = "built Mach-O -> its manifest source"),
+    "overlay_data": attr.label_keyed_string_dict(allow_files = True, doc = "other overlay file -> its manifest source"),
+    "overlay_files": attr.label_list(allow_files = True, doc = "overlay files the manifest names by tree path"),
+    "_hwtest": attr.label(default = "//bazel:hwtest", providers = [BuildSettingInfo]),
+    "_kind": attr.label(default = "//ipsw:kind"),
+    "_profile": attr.label(default = "//bazel:profile"),
+    "_bootstrap_configuration": _tool("//drivers/SwitchBootstrap:configuration"),
+    "_bootstrap_job": attr.label(default = "//drivers/SwitchBootstrap:com.brunostjohn.switch.bootstrap.plist", allow_single_file = True),
+    "_bootstrap_apps_job": attr.label(default = "//drivers/SwitchAppRegistration:com.brunostjohn.switch.bootstrap-apps.plist", allow_single_file = True),
+    "_sdwake_job": attr.label(default = "//drivers/NativeSwitchBlock:helper/com.brunostjohn.switch.sdwake.plist", allow_single_file = True),
+    "_launchd_catalog": _tool("//tools/package:launchd_catalog"),
+    "_overlay": _tool("//tools/package:overlay"),
+}
+
+boot_baseline_package = rule(
+    implementation = _boot_baseline_package_impl,
+    doc = "Overlay, bootstrap, launchd catalog and non-kernel boot files for baseline APFS image composition.",
+    attrs = _BASELINE_SHARED_ATTRS | {
+        "out": attr.string(default = "ios_baseline"),
+        "_prebuilt": attr.label(default = "//install:prebuilt", providers = [BuildSettingInfo]),
+    },
+)
 
 boot_package = rule(
     implementation = _boot_package_impl,
     doc = "The Hekate boot entry (switchroot/ios/*, bootloader/ini/ios.ini, bootloader/res/icon_ios_hue.bmp, " +
           "overlay/<absolute path>) from the prelinked kernel, the IPSW's trust caches, the GPU trust cache, the " +
           "overlay, the boot logo and the native loader's sources.",
-    attrs = {
+    attrs = _BASELINE_SHARED_ATTRS | {
         "out": attr.string(default = "ios"),
-        "ini": attr.label(mandatory = True, allow_single_file = True, doc = "bootloader/ini/ios.ini"),
         "kernel": attr.label(mandatory = True, allow_single_file = True),
         "adt": attr.label(mandatory = True, allow_single_file = True, doc = "the board ADT (//boot:adt)"),
         "_apple_adt": attr.label(default = "//ipsw:device_tree", allow_single_file = True),
@@ -490,24 +579,10 @@ boot_package = rule(
         "system_trust": attr.label(mandatory = True, allow_single_file = True, doc = "the System cryptex's module"),
         "data_seed": attr.label(mandatory = True, allow_single_file = True),
         "script_template": attr.label(mandatory = True, allow_single_file = True),
-        "bl31": attr.label(mandatory = True, allow_single_file = True),
         "bl33": attr.label(mandatory = True, allow_single_file = True),
         "dtb": attr.label(mandatory = True, allow_single_file = True),
-        "bootlogo": attr.label(mandatory = True, allow_single_file = True),
-        "icon": attr.label(mandatory = True, allow_single_file = True),
         "exporter": attr.label(mandatory = True, allow_single_file = True),
         "bt_patch": attr.label(mandatory = True, allow_single_file = True),
-        "bootstrap_payload": attr.label(mandatory = True, allow_single_file = True),
-        "bootstrap_manifest": attr.label(mandatory = True, allow_single_file = True),
-        "launchd_catalog": attr.label(allow_single_file = True),
-        "launchd_catalog_signature": attr.label(allow_single_file = True),
-        "overlay_manifest": attr.label(mandatory = True, allow_single_file = True),
-        "installer_entitlements": attr.label(allow_single_file = True),
-        "_installer_seed_pin": _tool("//tools/package:installer_seed_pin"),
-        "portrait_header": attr.label(mandatory = True, allow_single_file = True),
-        "overlay_binaries": attr.label_keyed_string_dict(allow_files = True, doc = "built Mach-O -> its manifest source"),
-        "overlay_data": attr.label_keyed_string_dict(allow_files = True, doc = "other overlay file -> its manifest source"),
-        "overlay_files": attr.label_list(allow_files = True, doc = "overlay files the manifest names by tree path"),
         "loader_srcs": attr.label_list(allow_files = [".c", ".S"], mandatory = True, doc = "in link order"),
         "loader_window_srcs": attr.label_list(allow_files = True, doc = "those of loader_srcs that include layout.h/runs.h"),
         "loader_hdrs": attr.label_list(allow_files = True),
@@ -536,20 +611,11 @@ boot_package = rule(
             doc = "iOS 27's pinned pretranslate run: its trust modules join the bundle, its cache list the ADT",
         ),
         "_gpu_trustcache": attr.label(default = "//boot:gpu_trustcache"),
-        "_hwtest": attr.label(default = "//bazel:hwtest", providers = [BuildSettingInfo]),
-        "_kind": attr.label(default = "//ipsw:kind"),
-        "_profile": attr.label(default = "//bazel:profile"),
         # Only the loader's compile runs Xcode: a package staging the release's loader names neither, so the image
         # builder's graph on a Mac without Xcode holds none of @xcode's stand-ins.
         "xcode_env": attr.label(allow_single_file = True, doc = "@xcode//:xcode.env, unless the loader is prebuilt"),
         "xcode_identity": attr.label(allow_single_file = True, doc = "@xcode//:identity, unless the loader is prebuilt"),
         "_boot_args": _tool("//tools/package:boot_args"),
-        "_bootstrap_configuration": _tool("//drivers/SwitchBootstrap:configuration"),
-        "_bootstrap_job": attr.label(default = "//drivers/SwitchBootstrap:com.brunostjohn.switch.bootstrap.plist", allow_single_file = True),
-        "_bootstrap_apps_job": attr.label(default = "//drivers/SwitchAppRegistration:com.brunostjohn.switch.bootstrap-apps.plist", allow_single_file = True),
-        "_sdwake_job": attr.label(default = "//drivers/NativeSwitchBlock:helper/com.brunostjohn.switch.sdwake.plist", allow_single_file = True),
-        "_launchd_catalog": _tool("//tools/package:launchd_catalog"),
-        "_overlay": _tool("//tools/package:overlay"),
         "_adt_edit": _tool("//tools/package:adt_edit"),
         "_trust": _tool("//tools/package:trust"),
         "_window": _tool("//tools/package:window"),

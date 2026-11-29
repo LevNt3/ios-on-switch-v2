@@ -254,10 +254,10 @@ jobs:
         run: |
           launchd_dir="$RUNNER_TEMP/launchd-dir"
           mkdir -p "$launchd_dir"
-          bazel build --lockfile_mode=update --//install:prebuilt=release --output_groups=launchd_catalog //boot:package
+          bazel build --lockfile_mode=update --//install:prebuilt=release --output_groups=launchd_catalog //boot:baseline_package
           bazel build --lockfile_mode=update --//install:prebuilt=release //drivers/SwitchInstallPolicy:installd
 
-          for f in $(bazel cquery --lockfile_mode=update --//install:prebuilt=release --output_groups=launchd_catalog --output=files //boot:package); do
+          for f in $(bazel cquery --lockfile_mode=update --//install:prebuilt=release --output_groups=launchd_catalog --output=files //boot:baseline_package); do
             cp -L "$f" "$launchd_dir/"
           done
           installd_bin="$(bazel cquery --lockfile_mode=update --//install:prebuilt=release --output=files //drivers/SwitchInstallPolicy:installd | head -n1)"

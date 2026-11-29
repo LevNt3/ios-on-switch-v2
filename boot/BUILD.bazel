@@ -12,7 +12,7 @@ load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("//bazel/lint:defs.bzl", "lint_files")
 load("//kernel/rules:inputs.bzl", "tool_output")
-load(":defs.bzl", "boot_package")
+load(":defs.bzl", "boot_baseline_package", "boot_package")
 load(":hwtest_package_test.bzl", "hwtest_package_tests")
 load(":overlay.bzl", "BOOTSTRAP_DEVELOPMENT_PACKAGES", "BOOTSTRAP_PACKAGES", "OVERLAY_BINARIES")
 
@@ -125,44 +125,99 @@ write_file(
     newline = "unix",
 )
 
+_BASELINE_PACKAGE_ATTRS = {
+    "bl31": "//bazel/pinned:firmware/bl31.bin",
+    "bootlogo": "//boot/logo:bootlogo.bmp",
+    "bootstrap_manifest": select({
+        "//install:from_release": "@switch_release//:bootstrap_manifest",
+        "//conditions:default": "//bootstrap:manifest",
+    }),
+    "bootstrap_payload": select({
+        "//install:from_release": "@switch_release//:bootstrap_payload",
+        "//conditions:default": "//bootstrap:payload",
+    }),
+    "icon": "//boot/logo:icon_ios_hue.bmp",
+    "ini": ":ios_ini",
+    "installer_entitlements": select({
+        "//ipsw:21H461": "//apps/installer:SwitchInstaller.entitlements",
+        "//ipsw:24B119": "//apps/installer:SwitchInstaller27.entitlements",
+    }),
+    "launchd_catalog": select({
+        "//ipsw:21H461": "@ipsw//:os_launchd_catalog",
+        "//conditions:default": None,
+    }),
+    "launchd_catalog_signature": select({
+        "//ipsw:21H461": "@ipsw//:os_launchd_catalog_signature",
+        "//conditions:default": None,
+    }),
+    # The overlay's Mach-Os (the trust module hashes those the manifest trusts) and its other files, each by the
+    # source tree/overlay/manifest.json names it by.
+    "overlay_binaries": select({
+        "//install:from_release": {"@switch_release//:overlay/" + source: source for source in OVERLAY_BINARIES.values()},
+        "//conditions:default": OVERLAY_BINARIES,
+    }) | {
+        "//drivers/SwitchInstallPolicy:installd": "build/switch-apps/installd",
+    } | select({
+        ":local_debug": {
+            "//drivers/TegraGM20BMetal:fetchform": "build/switch-gpu/fetchform",
+        },
+        "//conditions:default": {},
+    }) | select({
+        ":local_hwtest": {
+            "//apps/hwtest:switch-texpeer": "build/switch-hwtest/switch-texpeer",
+        },
+        "//conditions:default": {},
+    }) | select({
+        ":local_hwtest_21H461": {"//apps/hwtest:SwitchHWTest17": "build/switch-hwtest/SwitchHWTest.ipa"},
+        ":local_hwtest_24B119": {
+            "//apps/hwtest:SwitchHWTest27": "build/switch-hwtest/SwitchHWTest.ipa",
+            "//apps/hwtest:SwitchHWTest27e": "build/switch-hwtest/SwitchHWTest27e.ipa",
+        },
+        "//conditions:default": {},
+    }),
+    "overlay_data": {
+        "//boot/logo:apple-logo~ipad.png": "build/progressui/apple-logo~ipad.png",
+    } | select({
+        "//install:from_release": {
+            "@switch_release//:bootstrap/packages/" + package + ".deb": source
+            for package, source in BOOTSTRAP_PACKAGES.items()
+        },
+        "//conditions:default": {
+            "//bootstrap:managed_" + package: source
+            for package, source in BOOTSTRAP_PACKAGES.items()
+        },
+    }) | select({
+        ":local_debug": BOOTSTRAP_DEVELOPMENT_PACKAGES,
+        "//conditions:default": {},
+    }) | select({
+        "//ipsw:21H461": {
+            "//bazel/pinned:overlay/wallpaper-1x/21H461/7570.iPadOS_17_Flat.plist": "build/wallpaper-1x/21H461/7570.iPadOS_17_Flat.plist",
+            "//bazel/pinned:overlay/wallpaper-1x/21H461/7560.Lake_Flat.plist": "build/wallpaper-1x/21H461/7560.Lake_Flat.plist",
+        },
+        "//ipsw:24B119": {
+            "//bazel/pinned:overlay/wallpaper-1x/24B119/7570.iPadOS_17.plist": "build/wallpaper-1x/24B119/7570.iPadOS_17.plist",
+            "//bazel/pinned:overlay/wallpaper-1x/24B119/7560.Lake.plist": "build/wallpaper-1x/24B119/7560.Lake.plist",
+        },
+    }),
+    "overlay_files": ["//overlay:overlay_sources"],
+    "overlay_manifest": "//overlay:manifest.json",
+    "portrait_header": "//drivers/NativeMobileDisplay:SwitchPortrait.h",
+}
+
 # --//install:prebuilt=release: the GitHub release's kernel (prelinked here), overlay Mach-Os, GPU trust cache, lz4 and
 # loader, with the release's --//boot:smp.
 boot_package(
     name = "package",
     adt = ":adt",
     app_trust = "//ipsw:app_cryptex_trust",
-    bl31 = "//bazel/pinned:firmware/bl31.bin",
     bl33 = "//bazel/pinned:firmware/bl33.bin",
-    bootlogo = "//boot/logo:bootlogo.bmp",
-    bootstrap_manifest = select({
-        "//install:from_release": "@switch_release//:bootstrap_manifest",
-        "//conditions:default": "//bootstrap:manifest",
-    }),
-    bootstrap_payload = select({
-        "//install:from_release": "@switch_release//:bootstrap_payload",
-        "//conditions:default": "//bootstrap:payload",
-    }),
     bt_patch = "//bazel/pinned:firmware/BCM4356A3.hcd",
     data_seed = "//bazel/pinned:data-seed/data-v10.dbr",
     dtb = "//bazel/pinned:firmware/oled-sku3.dtb",
     exporter = "//bazel/pinned:firmware/exporter.uimg",
-    icon = "//boot/logo:icon_ios_hue.bmp",
-    ini = ":ios_ini",
-    installer_entitlements = select({
-        "//ipsw:21H461": "//apps/installer:SwitchInstaller.entitlements",
-        "//ipsw:24B119": "//apps/installer:SwitchInstaller27.entitlements",
-    }),
     kernel = select({
         "//install:from_release": "//install:release_kernel",
         "//conditions:default": "//kernel:prelinked",
-    }),
-    launchd_catalog = select({
-        "//ipsw:21H461": "@ipsw//:os_launchd_catalog",
-        "//conditions:default": None,
-    }),
-    launchd_catalog_signature = select({
-        "//ipsw:21H461": "@ipsw//:os_launchd_catalog_signature",
-        "//conditions:default": None,
     }),
     linker_script = ":loader/link.ld",
     loader_hdrs = [
@@ -208,58 +263,6 @@ boot_package(
         "//install:from_release": "@switch_release//:lz4",
         "//conditions:default": "//tools:lz4",
     }),
-    # The overlay's Mach-Os (the trust module hashes those the manifest trusts) and its other files, each by the
-    # source tree/overlay/manifest.json names it by.
-    overlay_binaries = select({
-        "//install:from_release": {"@switch_release//:overlay/" + source: source for source in OVERLAY_BINARIES.values()},
-        "//conditions:default": OVERLAY_BINARIES,
-    }) | {
-        "//drivers/SwitchInstallPolicy:installd": "build/switch-apps/installd",
-    } | select({
-        ":local_debug": {
-            "//drivers/TegraGM20BMetal:fetchform": "build/switch-gpu/fetchform",
-        },
-        "//conditions:default": {},
-    }) | select({
-        ":local_hwtest": {
-            "//apps/hwtest:switch-texpeer": "build/switch-hwtest/switch-texpeer",
-        },
-        "//conditions:default": {},
-    }) | select({
-        ":local_hwtest_21H461": {"//apps/hwtest:SwitchHWTest17": "build/switch-hwtest/SwitchHWTest.ipa"},
-        ":local_hwtest_24B119": {
-            "//apps/hwtest:SwitchHWTest27": "build/switch-hwtest/SwitchHWTest.ipa",
-            "//apps/hwtest:SwitchHWTest27e": "build/switch-hwtest/SwitchHWTest27e.ipa",
-        },
-        "//conditions:default": {},
-    }),
-    overlay_data = {
-        "//boot/logo:apple-logo~ipad.png": "build/progressui/apple-logo~ipad.png",
-    } | select({
-        "//install:from_release": {
-            "@switch_release//:bootstrap/packages/" + package + ".deb": source
-            for package, source in BOOTSTRAP_PACKAGES.items()
-        },
-        "//conditions:default": {
-            "//bootstrap:managed_" + package: source
-            for package, source in BOOTSTRAP_PACKAGES.items()
-        },
-    }) | select({
-        ":local_debug": BOOTSTRAP_DEVELOPMENT_PACKAGES,
-        "//conditions:default": {},
-    }) | select({
-        "//ipsw:21H461": {
-            "//bazel/pinned:overlay/wallpaper-1x/21H461/7570.iPadOS_17_Flat.plist": "build/wallpaper-1x/21H461/7570.iPadOS_17_Flat.plist",
-            "//bazel/pinned:overlay/wallpaper-1x/21H461/7560.Lake_Flat.plist": "build/wallpaper-1x/21H461/7560.Lake_Flat.plist",
-        },
-        "//ipsw:24B119": {
-            "//bazel/pinned:overlay/wallpaper-1x/24B119/7570.iPadOS_17.plist": "build/wallpaper-1x/24B119/7570.iPadOS_17.plist",
-            "//bazel/pinned:overlay/wallpaper-1x/24B119/7560.Lake.plist": "build/wallpaper-1x/24B119/7560.Lake.plist",
-        },
-    }),
-    overlay_files = ["//overlay:overlay_sources"],
-    overlay_manifest = "//overlay:manifest.json",
-    portrait_header = "//drivers/NativeMobileDisplay:SwitchPortrait.h",
     prebuilt_loader = select({
         "//install:from_release": "@switch_release//:loader",
         "//conditions:default": None,
@@ -283,6 +286,14 @@ boot_package(
         "//install:from_release": None,
         "//conditions:default": "@xcode//:identity",
     }),
+    **_BASELINE_PACKAGE_ATTRS
+)
+
+boot_baseline_package(
+    name = "baseline_package",
+    out = "ios_baseline",
+    tags = ["manual"],
+    **_BASELINE_PACKAGE_ATTRS
 )
 
 # The loader and the window constants it was compiled for (constants.json: layout.h's and runs.h's), which the release
@@ -312,13 +323,6 @@ filegroup(
     name = "kernel_window",
     srcs = [":package"],
     output_group = "kernel_window",
-)
-
-filegroup(
-    name = "baseline_package",
-    srcs = [":package"],
-    output_group = "apfs_baseline",
-    tags = ["manual"],
 )
 
 py_test(
