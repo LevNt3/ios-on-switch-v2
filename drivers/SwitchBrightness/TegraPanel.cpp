@@ -52,14 +52,19 @@ extern "C" __attribute__((weak)) void native_legacy_frame_end_release(void)
 
 extern "C" bool native_legacy_frame_end_held(void);
 
+extern "C" __attribute__((weak)) uint32_t tegra_display_panel_id(void)
+{
+    return 0x2050;
+}
+
 namespace {
 using namespace tegra_panel;
-constexpr vm_offset_t kCarPA = 0x60006000, kDisplayAPA = 0x54200000, kDsiPA = 0x54300000;
+constexpr vm_offset_t kCarPA = 0x60006000, kDisplayAPA = 0x54200000, kDsiPA = 0x54300000, kPwmPA = 0x7000A000;
 constexpr vm_size_t kDcMapBytes = 0x2000;  // through DC_DISP_DISPLAY_DBG_TIMING
 constexpr uint32_t kDisplayAInterrupt =
     105;  // GIC SPI 73 (hekate irq.h IRQ_DISPLAY, mainline tegra210.dtsi dc@54200000)
 
-// Clock and reset controller, byte offsets (hekate bdk/soc/clock.h): DISP1 is L27, DSI is H16.
+// Clock and reset controller, byte offsets (hekate bdk/soc/clock.h): DISP1 is L27, PWM is L17, DSI is H16.
 enum : uint32_t {
     RST_DEVICES_L = 0x004,
     RST_DEVICES_H = 0x008,
@@ -67,7 +72,8 @@ enum : uint32_t {
     CLK_OUT_ENB_H = 0x014
 };
 
-constexpr uint32_t kDisp1 = 1u << 27, kDsiClock = 1u << 16;
+constexpr uint32_t kPwmClock = 1u << 17, kDisp1 = 1u << 27, kDsiClock = 1u << 16;
+constexpr uint32_t PWM_CSR_0 = 0x00, kPwmEnable = 1u << 31, kPanelOled = 0x2050;
 
 // Display controller A, word indices. DISPLAY_COMMAND bits 6:5 are the controller mode, 0 = stopped.
 enum : uint32_t {
@@ -123,7 +129,7 @@ timer_call_data_t gStepTimer;
 uint64_t gStepDeadline;  // mach absolute time the step timer was last armed for
 
 IOLock *volatile gLock;  // serializes commands
-volatile uint8_t *gCar;
+volatile uint8_t *gCar, *gPwm;
 SwitchMMIOWords gDc, gDsi;
 bool gControlSent, gHaveLevel;
 unsigned gLevel;
@@ -316,6 +322,47 @@ int bootLevel()
     return static_cast<int>(duty * TEGRA_PANEL_BRIGHTNESS_MAX / 255);
 }
 
+bool isLcdPanel()
+{
+    const uint32_t id = tegra_display_panel_id();
+    return id != 0u && id != kPanelOled;
+}
+
+bool pwmRunning()
+{
+    if (!gCar)
+        gCar = switch_mmio_map(kCarPA, 0x1000);
+    if (!gPwm)
+        gPwm = switch_mmio_map(kPwmPA, 0x100);
+    if (!gCar || !gPwm)
+        return false;
+    return ((switch_mmio_read32(gCar, CLK_OUT_ENB_L) & kPwmClock) != 0u) &&
+           ((switch_mmio_read32(gCar, RST_DEVICES_L) & kPwmClock) == 0u);
+}
+
+int pwmSetBrightness(unsigned level)
+{
+    if (!pwmRunning())
+        return -1;
+    const uint32_t duty = level >> 3;
+    switch_mmio_write32(gPwm, PWM_CSR_0, kPwmEnable | (duty << 16));
+    (void)switch_mmio_read32(gPwm, PWM_CSR_0);
+    return 0;
+}
+
+int pwmBootLevel()
+{
+    if (!pwmRunning())
+        return -1;
+    const uint32_t csr = switch_mmio_read32(gPwm, PWM_CSR_0);
+    if (!(csr & kPwmEnable))
+        return -1;
+    uint32_t duty = (csr >> 16) & 0x1ffu;
+    if (duty > 255u)
+        duty = 255u;
+    return static_cast<int>((duty << 3) | (duty >> 5));
+}
+
 template <typename F> int locked(F body)
 {
     IOLock *lock = makeLock(&gLock);
@@ -333,7 +380,7 @@ extern "C" int tegra_panel_set_brightness(unsigned level)
     if (level > TEGRA_PANEL_BRIGHTNESS_MAX)
         level = TEGRA_PANEL_BRIGHTNESS_MAX;
     return locked([level] {
-        const int result = setBrightness(level);
+        const int result = isLcdPanel() ? pwmSetBrightness(level) : setBrightness(level);
         if (!result) {
             gLevel = level;
             gHaveLevel = true;
@@ -345,14 +392,17 @@ extern "C" int tegra_panel_set_brightness(unsigned level)
 extern "C" int tegra_panel_power_off(void)
 {
     return locked([] {
+        const bool lcd = isLcdPanel();
         // Remember what was showing before the brightness goes to 0, for tegra_panel_power_on(-1).
         if (!gHaveLevel) {
-            const int boot = bootLevel();
+            const int boot = lcd ? pwmBootLevel() : bootLevel();
             if (boot >= 0) {
                 gLevel = static_cast<unsigned>(boot);
                 gHaveLevel = true;
             }
         }
+        if (lcd)
+            return pwmSetBrightness(0);
         int result = sendBrightness(0);
         if (result)
             return result;
@@ -373,6 +423,23 @@ extern "C" int tegra_panel_power_off(void)
 extern "C" int tegra_panel_power_on(int level)
 {
     return locked([level] {
+        const bool lcd = isLcdPanel();
+        unsigned target = TEGRA_PANEL_BRIGHTNESS_MAX / 2;
+        if (level >= 0) {
+            target = static_cast<unsigned>(level);
+        } else if (gHaveLevel) {
+            target = gLevel;
+        }
+        if (target > TEGRA_PANEL_BRIGHTNESS_MAX)
+            target = TEGRA_PANEL_BRIGHTNESS_MAX;
+        if (lcd) {
+            const int result = pwmSetBrightness(target);
+            if (!result) {
+                gLevel = target;
+                gHaveLevel = true;
+            }
+            return result;
+        }
         if (!displayRunning())
             return -1;
         play(nullptr, 0, "scanout restart");
@@ -388,14 +455,6 @@ extern "C" int tegra_panel_power_on(int level)
         if (result)
             return result;
         IOSleep(20);
-        unsigned target = TEGRA_PANEL_BRIGHTNESS_MAX / 2;
-        if (level >= 0) {
-            target = static_cast<unsigned>(level);
-        } else if (gHaveLevel) {
-            target = gLevel;
-        }
-        if (target > TEGRA_PANEL_BRIGHTNESS_MAX)
-            target = TEGRA_PANEL_BRIGHTNESS_MAX;
         result = sendBrightness(target);
         if (result)
             return result;
@@ -408,7 +467,7 @@ extern "C" int tegra_panel_power_on(int level)
 extern "C" int tegra_panel_boot_brightness(void)
 {
     return locked([] {
-        return bootLevel();
+        return isLcdPanel() ? pwmBootLevel() : bootLevel();
     });
 }
 

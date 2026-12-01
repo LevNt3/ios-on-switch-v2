@@ -6,11 +6,13 @@ Supports both unstripped/debug Mach-Os (via LC_SYMTAB symbols) and --config=rele
 LTO-stripped Mach-Os (via __TEXT string ADRP+ADD xrefs and CAR PWM hardware register signatures).
 
 Patches applied:
-  1. Neutralize OLED MIPI DCS brightness/power commands in drivers/SwitchBrightness/TegraPanel.cpp:
-     - _tegra_panel_set_brightness  -> mov w0, #0; ret
+  1. Replace OLED MIPI DCS brightness/power commands in drivers/SwitchBrightness/TegraPanel.cpp
+     with Switch V2 (Iowa) PWM0 LCD backlight control:
+     - _tegra_panel_set_brightness  -> map PWM0 (0x7000A000) via _ml_io_map (cached in gCar),
+                                       clamp level to 0x7ff, write PWM_CSR_0 = 0x80000000 | ((level >> 3) << 16)
+     - _tegra_panel_boot_brightness -> map PWM0, read PWM_CSR_0, return (duty << 3) | (duty >> 5)
      - _tegra_panel_power_off       -> mov w0, #0; ret
      - _tegra_panel_power_on        -> mov w0, #0; ret
-     - _tegra_panel_boot_brightness -> mov w0, #1024; ret (50% mid-scale so SwitchBacklight settles cleanly)
   2. Neutralize the shared PWM controller reset in SwitchThermal::fanPowerOn()
      (drivers/SwitchPower/SwitchThermal.cpp): on Switch V2, PWM0 drives the LCD backlight while
      PWM1 drives the fan behind the same CLK_SOURCE_PWM and RST_DEVICES_L bit 17. Asserting
@@ -40,6 +42,9 @@ INSN_MOV_W0_1024 = 0x52808000
 INSN_RET = 0xD65F03C0
 INSN_NOP = 0xD503201F
 INSN_CMP_W0_7FF = 0x711FFC1F
+INSN_MOVZ_W0_5420_LSL16 = 0x52AA8400
+INSN_MOVZ_W0_5430_LSL16 = 0x52AA8600
+INSN_MOVZ_W1_2000 = 0x52840001
 
 # CAR offsets in drivers/SwitchPower/SwitchThermal.cpp:184-190.
 CAR_CLK_SOURCE_PWM = 0x110
@@ -48,11 +53,9 @@ CAR_RST_DEV_L_CLR = 0x304
 CAR_CLK_ENB_L_SET = 0x320
 CAR_CLK_ENB_L_CLR = 0x324
 
-TEGRA_PANEL_PATCHES: tuple[tuple[str, tuple[int, int]], ...] = (
-    ('_tegra_panel_set_brightness', (INSN_MOV_W0_0, INSN_RET)),
+TEGRA_PANEL_POWER_PATCHES: tuple[tuple[str, tuple[int, int]], ...] = (
     ('_tegra_panel_power_off', (INSN_MOV_W0_0, INSN_RET)),
     ('_tegra_panel_power_on', (INSN_MOV_W0_0, INSN_RET)),
-    ('_tegra_panel_boot_brightness', (INSN_MOV_W0_1024, INSN_RET)),
 )
 
 
@@ -100,6 +103,221 @@ def _decode_str_uimm_32(insn: int) -> tuple[int, int, int] | None:
     rn = (insn >> 5) & 0x1F
     rt = insn & 0x1F
     return rn, rt, imm12 * 4
+
+
+def _decode_str_uimm_64(insn: int) -> tuple[int, int, int] | None:
+    """Decode AArch64 `STR Xt, [Xn, #pimm]` (64-bit unsigned offset)."""
+    if (insn & 0xFFC00000) != 0xF9000000:
+        return None
+    imm12 = (insn >> 10) & 0xFFF
+    rn = (insn >> 5) & 0x1F
+    rt = insn & 0x1F
+    return rn, rt, imm12 * 8
+
+
+def _decode_adrp(pc_va: int, insn: int) -> tuple[int, int] | None:
+    if (insn & 0x9F000000) != 0x90000000:
+        return None
+    rd = insn & 0x1F
+    immlo = (insn >> 29) & 3
+    immhi = (insn >> 5) & 0x7FFFF
+    imm = (immhi << 2) | immlo
+    if imm & (1 << 20):
+        imm -= 1 << 21
+    return rd, (pc_va & ~0xFFF) + (imm << 12)
+
+
+def _decode_bl(pc_va: int, insn: int) -> int | None:
+    if (insn & 0xFC000000) != 0x94000000:
+        return None
+    imm26 = insn & 0x03FFFFFF
+    if imm26 & (1 << 25):
+        imm26 -= 1 << 26
+    return pc_va + imm26 * 4
+
+
+def _encode_adrp(pc_va: int, target_va: int, rd: int) -> int:
+    diff = (target_va & ~0xFFF) - (pc_va & ~0xFFF)
+    imm = diff >> 12
+    if not -(1 << 20) <= imm < (1 << 20):
+        raise ValueError(f'ADRP target {target_va:#x} out of range from {pc_va:#x}')
+    immlo = imm & 3
+    immhi = (imm >> 2) & 0x7FFFF
+    return 0x90000000 | (immlo << 29) | (immhi << 5) | (rd & 0x1F)
+
+
+def _encode_ldr_x_uimm(rt: int, rn: int, byte_off: int) -> int:
+    if byte_off < 0 or byte_off % 8 or byte_off >= 0x8000:
+        raise ValueError(f'LDR X offset {byte_off:#x} out of range')
+    return 0xF9400000 | ((byte_off // 8) << 10) | ((rn & 0x1F) << 5) | (rt & 0x1F)
+
+
+def _encode_str_x_uimm(rt: int, rn: int, byte_off: int) -> int:
+    if byte_off < 0 or byte_off % 8 or byte_off >= 0x8000:
+        raise ValueError(f'STR X offset {byte_off:#x} out of range')
+    return 0xF9000000 | ((byte_off // 8) << 10) | ((rn & 0x1F) << 5) | (rt & 0x1F)
+
+
+def _encode_bl(pc_va: int, target_va: int) -> int:
+    diff = target_va - pc_va
+    if diff % 4:
+        raise ValueError(f'unaligned BL target {target_va:#x}')
+    imm26 = diff >> 2
+    if not -(1 << 25) <= imm26 < (1 << 25):
+        raise ValueError(f'BL target {target_va:#x} out of range from {pc_va:#x}')
+    return 0x94000000 | (imm26 & 0x03FFFFFF)
+
+
+def _encode_cbz_x(rt: int, insn_delta: int) -> int:
+    if not -(1 << 18) <= insn_delta < (1 << 18):
+        raise ValueError(f'CBZ delta {insn_delta} out of range')
+    return 0xB4000000 | ((insn_delta & 0x7FFFF) << 5) | (rt & 0x1F)
+
+
+def _encode_cbnz_x(rt: int, insn_delta: int) -> int:
+    if not -(1 << 18) <= insn_delta < (1 << 18):
+        raise ValueError(f'CBNZ delta {insn_delta} out of range')
+    return 0xB5000000 | ((insn_delta & 0x7FFFF) << 5) | (rt & 0x1F)
+
+
+def _encode_tbz_w(rt: int, bit: int, insn_delta: int) -> int:
+    if not 0 <= bit < 32 or not -(1 << 13) <= insn_delta < (1 << 13):
+        raise ValueError(f'TBZ bit={bit} delta={insn_delta} out of range')
+    return 0x36000000 | ((bit & 0x1F) << 19) | ((insn_delta & 0x3FFF) << 5) | (rt & 0x1F)
+
+
+def _build_pwm_set_brightness(fn_va: int, ml_io_map_va: int, cache_va: int) -> tuple[int, ...]:
+    """Emit AArch64 code for _tegra_panel_set_brightness(unsigned level) driving Switch V2 PWM0."""
+    page_off = cache_va & 0xFFF
+    return (
+        0xA9BE7BFD,                                         # 0:  stp x29, x30, [sp, #-32]!
+        0xA90153F3,                                         # 1:  stp x19, x20, [sp, #16]
+        0x910003FD,                                         # 2:  mov x29, sp
+        0x711FFC1F,                                         # 3:  cmp w0, #0x7ff
+        0x5280FFF3,                                         # 4:  mov w19, #0x7ff
+        0x1A939013,                                         # 5:  csel w19, w0, w19, ls
+        _encode_adrp(fn_va + 6 * 4, cache_va, 20),          # 6:  adrp x20, cache_va@PAGE
+        _encode_ldr_x_uimm(8, 20, page_off),                # 7:  ldr x8, [x20, #page_off]
+        _encode_cbnz_x(8, 8),                               # 8:  cbnz x8, +8 -> 16
+        0x52940000,                                         # 9:  movz w0, #0xa000
+        0x72AE0000,                                         # 10: movk w0, #0x7000, lsl #16 (0x7000a000)
+        0x52802001,                                         # 11: movz w1, #0x100
+        _encode_bl(fn_va + 12 * 4, ml_io_map_va),           # 12: bl _ml_io_map
+        _encode_cbz_x(0, 10),                               # 13: cbz x0, +10 -> 23 (.fail)
+        _encode_str_x_uimm(0, 20, page_off),                # 14: str x0, [x20, #page_off]
+        0xAA0003E8,                                         # 15: mov x8, x0
+        0x53037E60,                                         # 16: lsr w0, w19, #3
+        0x52B00001,                                         # 17: movz w1, #0x8000, lsl #16
+        0x2A004020,                                         # 18: orr w0, w1, w0, lsl #16
+        0xB9000100,                                         # 19: str w0, [x8]
+        0xB9400101,                                         # 20: ldr w1, [x8]
+        0x52800000,                                         # 21: mov w0, #0
+        0x14000002,                                         # 22: b +2 -> 24 (.done)
+        0x12800000,                                         # 23: mov w0, #-1 (.fail)
+        0xA94153F3,                                         # 24: ldp x19, x20, [sp, #16] (.done)
+        0xA8C27BFD,                                         # 25: ldp x29, x30, [sp], #32
+        INSN_RET,                                           # 26: ret
+    )
+
+
+def _build_pwm_boot_brightness(fn_va: int, ml_io_map_va: int, cache_va: int) -> tuple[int, ...]:
+    """Emit AArch64 code for _tegra_panel_boot_brightness(void) reading Switch V2 PWM0."""
+    page_off = cache_va & 0xFFF
+    return (
+        0xA9BE7BFD,                                         # 0:  stp x29, x30, [sp, #-32]!
+        0xF9000BF3,                                         # 1:  str x19, [sp, #16]
+        0x910003FD,                                         # 2:  mov x29, sp
+        _encode_adrp(fn_va + 3 * 4, cache_va, 19),          # 3:  adrp x19, cache_va@PAGE
+        _encode_ldr_x_uimm(8, 19, page_off),                # 4:  ldr x8, [x19, #page_off]
+        _encode_cbnz_x(8, 8),                               # 5:  cbnz x8, +8 -> 13
+        0x52940000,                                         # 6:  movz w0, #0xa000
+        0x72AE0000,                                         # 7:  movk w0, #0x7000, lsl #16 (0x7000a000)
+        0x52802001,                                         # 8:  movz w1, #0x100
+        _encode_bl(fn_va + 9 * 4, ml_io_map_va),            # 9:  bl _ml_io_map
+        _encode_cbz_x(0, 12),                               # 10: cbz x0, +12 -> 22 (.fail)
+        _encode_str_x_uimm(0, 19, page_off),                # 11: str x0, [x19, #page_off]
+        0xAA0003E8,                                         # 12: mov x8, x0
+        0xB9400100,                                         # 13: ldr w0, [x8]
+        _encode_tbz_w(0, 31, 8),                            # 14: tbz w0, #31, +8 -> 22 (.fail)
+        0x53106000,                                         # 15: ubfx w0, w0, #16, #9
+        0x7103FC1F,                                         # 16: cmp w0, #0xff
+        0x52801FE1,                                         # 17: mov w1, #0xff
+        0x1A819000,                                         # 18: csel w0, w0, w1, ls
+        0x53057C01,                                         # 19: lsr w1, w0, #5
+        0x2A000C20,                                         # 20: orr w0, w1, w0, lsl #3
+        0x14000002,                                         # 21: b +2 -> 23 (.done)
+        0x12800000,                                         # 22: mov w0, #-1 (.fail)
+        0xF9400BF3,                                         # 23: ldr x19, [sp, #16] (.done)
+        0xA8C27BFD,                                         # 24: ldp x29, x30, [sp], #32
+        INSN_RET,                                           # 25: ret
+    )
+
+
+def _find_display_running_pwm_targets(
+    data: bytes,
+    image: dict[str, object],
+    exec_secs: list[dict[str, object]],
+    ext_by_name: dict[str, list],
+) -> tuple[int, int]:
+    """Locate _ml_io_map and TegraPanel's gCar slot (repurposed to cache PWM0 VA) from displayRunning()."""
+    text_sec = max((s for s in exec_secs if s['name'] == '__text'), key=lambda s: s['size'])
+    te_va = text_sec['va']
+    insns = tuple(w for (w,) in U32_LE.iter_unpack(data[text_sec['fileoff'] : text_sec['fileoff'] + text_sec['size']]))
+
+    hits: list[tuple[int, int]] = []
+    for i, w in enumerate(insns):
+        if w != INSN_MOVZ_W0_5420_LSL16:
+            continue
+        if not any(insns[j] == INSN_MOVZ_W1_2000 for j in range(i + 1, min(len(insns), i + 4))):
+            continue
+        ml_io_map_va = None
+        first_bl_idx = None
+        for j in range(i + 1, min(len(insns), i + 6)):
+            target = _decode_bl(te_va + 4 * j, insns[j])
+            if target is not None:
+                ml_io_map_va = target
+                first_bl_idx = j
+                break
+        if ml_io_map_va is None or first_bl_idx is None:
+            continue
+
+        saw_dsi = False
+        bl_calls: list[int] = []
+        for j in range(first_bl_idx + 1, min(len(insns), first_bl_idx + 24)):
+            if insns[j] == INSN_MOVZ_W0_5430_LSL16:
+                saw_dsi = True
+            target = _decode_bl(te_va + 4 * j, insns[j])
+            if target == ml_io_map_va:
+                bl_calls.append(j)
+        if not saw_dsi or len(bl_calls) < 2:
+            continue
+
+        car_bl_idx = bl_calls[1]
+        for j in range(car_bl_idx + 1, min(len(insns), car_bl_idx + 4)):
+            decoded_str = _decode_str_uimm_64(insns[j])
+            if not decoded_str or decoded_str[1] != 0:
+                continue
+            rn, _, uimm8 = decoded_str
+            for k in range(j - 1, max(-1, j - 33), -1):
+                decoded_adrp = _decode_adrp(te_va + 4 * k, insns[k])
+                if decoded_adrp and decoded_adrp[0] == rn:
+                    cache_va = decoded_adrp[1] + uimm8
+                    if cache_va % 8 == 0:
+                        hits.append((ml_io_map_va, cache_va))
+                    break
+            break
+
+    unique_hits = sorted(set(hits))
+    if len(unique_hits) != 1:
+        raise ValueError(f'Expected 1 TegraPanel displayRunning() ml_io_map/gCar site, found {unique_hits}')
+    ml_io_map_va, cache_va = unique_hits[0]
+    if '_ml_io_map' in ext_by_name:
+        syms = ext_by_name['_ml_io_map']
+        if len(syms) != 1 or syms[0].value != ml_io_map_va:
+            raise ValueError(
+                f'displayRunning() BL target {ml_io_map_va:#x} disagrees with _ml_io_map symbol {syms}'
+            )
+    return ml_io_map_va, cache_va
 
 
 def _find_string_xrefs(
@@ -190,6 +408,53 @@ def _find_function_start(insns: tuple[int, ...], xref_idx: int) -> int:
     raise ValueError(f'Could not find AArch64 prologue before instruction index {xref_idx}')
 
 
+def _stripped_function_bytes(insns: tuple[int, ...], start_idx: int) -> int:
+    """Measure a stripped AArch64 function's byte span up to its final RET."""
+    max_branch = start_idx
+    limit = min(len(insns), start_idx + 512)
+    for k in range(start_idx, limit):
+        w = insns[k]
+        delta = None
+        if (w & 0xFC000000) == 0x14000000:  # b
+            imm26 = w & 0x03FFFFFF
+            delta = imm26 - (1 << 26) if (imm26 & (1 << 25)) else imm26
+        elif (w & 0xFF000010) == 0x54000000 or (w & 0x7E000000) == 0x34000000:  # b.cond / cbz / cbnz
+            imm19 = (w >> 5) & 0x7FFFF
+            delta = imm19 - (1 << 19) if (imm19 & (1 << 18)) else imm19
+        elif (w & 0x7E000000) == 0x36000000:  # tbz / tbnz
+            imm14 = (w >> 5) & 0x3FFF
+            delta = imm14 - (1 << 14) if (imm14 & (1 << 13)) else imm14
+        if delta is not None and 0 < delta < 512:
+            max_branch = max(max_branch, k + delta)
+        if w == INSN_RET and (
+            k >= max_branch or (k + 1 == max_branch and k + 1 < len(insns) and _is_prev_terminator(insns[k + 1]))
+        ):
+            return (k + 1 - start_idx) * 4
+    raise ValueError(f'Could not determine byte span of stripped function at instruction index {start_idx}')
+
+
+def _make_tegra_panel_patch_map(
+    set_va: int,
+    boot_va: int,
+    ml_io_map_va: int,
+    cache_va: int,
+) -> tuple[tuple[str, tuple[int, ...], str], ...]:
+    return (
+        (
+            '_tegra_panel_set_brightness',
+            _build_pwm_set_brightness(set_va, ml_io_map_va, cache_va),
+            'set Switch V2 PWM0 LCD brightness',
+        ),
+        ('_tegra_panel_power_off', TEGRA_PANEL_POWER_PATCHES[0][1], 'neutralize OLED DCS panel call'),
+        ('_tegra_panel_power_on', TEGRA_PANEL_POWER_PATCHES[1][1], 'neutralize OLED DCS panel call'),
+        (
+            '_tegra_panel_boot_brightness',
+            _build_pwm_boot_brightness(boot_va, ml_io_map_va, cache_va),
+            'read Switch V2 PWM0 LCD boot brightness',
+        ),
+    )
+
+
 def _find_tegra_panel_sites_by_symbols(
     data: bytes,
     image: dict[str, object],
@@ -197,21 +462,36 @@ def _find_tegra_panel_sites_by_symbols(
     sorted_vas: list[int],
     exec_secs: list[dict[str, object]],
 ) -> list[PatchSite]:
-    sites: list[PatchSite] = []
-    for sym_name, new_words in TEGRA_PANEL_PATCHES:
+    ml_io_map_va, cache_va = _find_display_running_pwm_targets(data, image, exec_secs, ext_by_name)
+    sym_vas: dict[str, int] = {}
+    for sym_name in (
+        '_tegra_panel_set_brightness',
+        '_tegra_panel_power_off',
+        '_tegra_panel_power_on',
+        '_tegra_panel_boot_brightness',
+    ):
         matches = ext_by_name.get(sym_name, [])
         if len(matches) != 1:
             raise ValueError(f'Expected 1 defined external symbol {sym_name}, found {len(matches)}')
-        sym = matches[0]
-        sec = _section_for_va(exec_secs, sym.value)
-        next_vas = [va for va in sorted_vas if va > sym.value]
+        sym_vas[sym_name] = matches[0].value
+
+    sites: list[PatchSite] = []
+    for sym_name, new_words, note in _make_tegra_panel_patch_map(
+        sym_vas['_tegra_panel_set_brightness'],
+        sym_vas['_tegra_panel_boot_brightness'],
+        ml_io_map_va,
+        cache_va,
+    ):
+        va = sym_vas[sym_name]
+        sec = _section_for_va(exec_secs, va)
+        next_vas = [next_va for next_va in sorted_vas if next_va > va]
         limit_va = min(sec['va'] + sec['size'], next_vas[0] if next_vas else sec['va'] + sec['size'])
         need_bytes = len(new_words) * 4
-        if limit_va - sym.value < need_bytes:
-            raise ValueError(f'{sym_name} ({sym.value:#x}) is smaller than {need_bytes} bytes')
-        fileoff = backed_offset(image['segments'], sym.value, need_bytes, len(data))
+        if limit_va - va < need_bytes:
+            raise ValueError(f'{sym_name} ({va:#x}) is smaller than {need_bytes} bytes')
+        fileoff = backed_offset(image['segments'], va, need_bytes, len(data))
         old_words = tuple(U32_LE.unpack_from(data, fileoff + 4 * i)[0] for i in range(len(new_words)))
-        sites.append(PatchSite(sym_name, sym.value, fileoff, old_words, new_words, 'neutralize OLED DCS panel call'))
+        sites.append(PatchSite(sym_name, va, fileoff, old_words, new_words, note))
     return sites
 
 
@@ -219,6 +499,7 @@ def _find_tegra_panel_sites_stripped(
     data: bytes,
     image: dict[str, object],
     exec_secs: list[dict[str, object]],
+    ext_by_name: dict[str, list],
 ) -> list[PatchSite]:
     # Under --config=release LTO + strip -x, TegraPanel's C symbols are stripped, but its
     # string literals in __TEXT and unique AArch64 guards remain intact in __TEXT_EXEC.
@@ -279,16 +560,21 @@ def _find_tegra_panel_sites_stripped(
     if len(set(resolved.values())) != 4:
         raise ValueError(f'Resolved TegraPanel functions collided: {resolved}')
 
+    ml_io_map_va, cache_va = _find_display_running_pwm_targets(data, image, exec_secs, ext_by_name)
+    set_va = text_sec['va'] + set_bright_idx * 4
+    boot_va = text_sec['va'] + boot_bright_idx * 4
+
     sites: list[PatchSite] = []
-    for sym_name, new_words in TEGRA_PANEL_PATCHES:
+    for sym_name, new_words, note in _make_tegra_panel_patch_map(set_va, boot_va, ml_io_map_va, cache_va):
         idx = resolved[sym_name]
         va = text_sec['va'] + idx * 4
         need_bytes = len(new_words) * 4
+        avail_bytes = _stripped_function_bytes(insns, idx)
+        if avail_bytes < need_bytes:
+            raise ValueError(f'{sym_name} ({va:#x}) stripped span {avail_bytes} is smaller than {need_bytes} bytes')
         fileoff = backed_offset(image['segments'], va, need_bytes, len(data))
         old_words = tuple(U32_LE.unpack_from(data, fileoff + 4 * i)[0] for i in range(len(new_words)))
-        sites.append(
-            PatchSite(sym_name, va, fileoff, old_words, new_words, 'neutralize OLED DCS panel call (xref)')
-        )
+        sites.append(PatchSite(sym_name, va, fileoff, old_words, new_words, f'{note} (xref)'))
     return sites
 
 
@@ -419,10 +705,18 @@ def find_patch_sites(data: bytes, include_pwm: bool = True) -> list[PatchSite]:
             exec_vas.add(sym.value)
     sorted_vas = sorted(exec_vas)
 
-    if any(name in ext_by_name for name, _ in TEGRA_PANEL_PATCHES):
+    if any(
+        name in ext_by_name
+        for name in (
+            '_tegra_panel_set_brightness',
+            '_tegra_panel_power_off',
+            '_tegra_panel_power_on',
+            '_tegra_panel_boot_brightness',
+        )
+    ):
         sites = _find_tegra_panel_sites_by_symbols(data, image, ext_by_name, sorted_vas, exec_secs)
     else:
-        sites = _find_tegra_panel_sites_stripped(data, image, exec_secs)
+        sites = _find_tegra_panel_sites_stripped(data, image, exec_secs, ext_by_name)
 
     if include_pwm:
         sites.extend(_find_thermal_pwm_sites(data, image, ext_by_name, sorted_vas, exec_secs))
